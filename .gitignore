@@ -1,0 +1,8 @@
+/target
+/.superpowers/
+/.cache/
+*.step
+*.stl
+*.glb
+.DS_Store
+Thumbs.db
