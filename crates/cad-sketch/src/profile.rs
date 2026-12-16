@@ -1,4 +1,3 @@
-use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
@@ -857,7 +856,7 @@ fn trace_dcel_faces(sub_curves: &[SubCurve]) -> Vec<CandidateLoop> {
     }
 
     for list in &mut outgoing {
-        list.sort_by(|&a, &b| cmp_half_edge_ccw(&half_edges[a], &half_edges[b]));
+        sort_outgoing_half_edges_ccw(list, &half_edges);
     }
 
     let mut pos_in_outgoing = vec![0usize; half_edges.len()];
@@ -923,12 +922,61 @@ fn snap_vertex(verts: &mut Vec<[f64; 2]>, pt: [f64; 2]) -> usize {
     idx
 }
 
-fn cmp_half_edge_ccw(a: &HalfEdge, b: &HalfEdge) -> Ordering {
-    let diff = a.out_angle - b.out_angle;
-    if diff.abs() <= ANGLE_TIE_TOL_RAD {
-        a.curvature.total_cmp(&b.curvature)
+/// Sorts outgoing half-edges at a DCEL vertex CCW by circular angle cluster, then curvature.
+///
+/// Pre-clustering consecutive edges within `ANGLE_TIE_TOL_RAD` (including across `TAU -> 0`)
+/// before sorting each cluster by `curvature.total_cmp` preserves strict weak ordering and
+/// avoids `0 / TAU` seam wraparound inversion.
+fn sort_outgoing_half_edges_ccw(list: &mut [usize], half_edges: &[HalfEdge]) {
+    if list.len() <= 1 {
+        return;
+    }
+
+    list.sort_by(|&a, &b| half_edges[a].out_angle.total_cmp(&half_edges[b].out_angle));
+
+    let sort_by_curvature = |slice: &mut [usize]| {
+        slice.sort_by(|&a, &b| half_edges[a].curvature.total_cmp(&half_edges[b].curvature));
+    };
+
+    let n = list.len();
+    let first_split = (1..n).find(|&i| {
+        half_edges[list[i]].out_angle - half_edges[list[i - 1]].out_angle > ANGLE_TIE_TOL_RAD
+    });
+
+    let Some(split_idx) = first_split else {
+        sort_by_curvature(list);
+        return;
+    };
+
+    let wrap_gap = circular_forward_diff(
+        half_edges[list[n - 1]].out_angle,
+        half_edges[list[0]].out_angle,
+    );
+    if wrap_gap <= ANGLE_TIE_TOL_RAD {
+        // Rotate so a cluster bridging the TAU -> 0 seam becomes contiguous.
+        list.rotate_left(split_idx);
+    }
+
+    let mut cluster_start = 0usize;
+    for i in 1..n {
+        let gap = circular_forward_diff(
+            half_edges[list[i - 1]].out_angle,
+            half_edges[list[i]].out_angle,
+        );
+        if gap > ANGLE_TIE_TOL_RAD {
+            sort_by_curvature(&mut list[cluster_start..i]);
+            cluster_start = i;
+        }
+    }
+    sort_by_curvature(&mut list[cluster_start..n]);
+}
+
+#[inline]
+fn circular_forward_diff(prev: f64, next: f64) -> f64 {
+    if next >= prev {
+        next - prev
     } else {
-        a.out_angle.total_cmp(&b.out_angle)
+        TAU - prev + next
     }
 }
 
@@ -1330,4 +1378,111 @@ fn dot2(a: [f64; 2], b: [f64; 2]) -> f64 {
 #[inline]
 fn cross2(a: [f64; 2], b: [f64; 2]) -> f64 {
     a[0] * b[1] - a[1] * b[0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_he(out_angle: f64, curvature: f64) -> HalfEdge {
+        HalfEdge {
+            dest: 0,
+            twin: 0,
+            out_angle,
+            curvature,
+            curve: ProfileCurve2D::Line {
+                p0: [0.0, 0.0],
+                p1: [1.0, 0.0],
+                entity_id: 1,
+                seg_idx: 0,
+            },
+        }
+    }
+
+    fn canonical_cyclic(order: &[usize], anchor: usize) -> Vec<usize> {
+        let pos = order.iter().position(|&x| x == anchor).unwrap();
+        let mut rotated = order.to_vec();
+        rotated.rotate_left(pos);
+        rotated
+    }
+
+    fn all_permutations(items: &[usize]) -> Vec<Vec<usize>> {
+        if items.len() <= 1 {
+            return vec![items.to_vec()];
+        }
+        let mut out = Vec::new();
+        for i in 0..items.len() {
+            let mut rest = items.to_vec();
+            let head = rest.remove(i);
+            for mut tail in all_permutations(&rest) {
+                tail.insert(0, head);
+                out.push(tail);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn sort_outgoing_merges_tau_seam_and_is_permutation_invariant() {
+        // 0: downward arc at 0.0 (-0.005)
+        // 1: perturbed line at TAU - 5e-8 (0.0)
+        // 2: upward shallow arc at 0.0 (+0.0025)
+        // 3: transverse edge at pi/2 (0.0)
+        // 4: transverse edge at 3*pi/2 (0.0)
+        let hes = vec![
+            dummy_he(0.0, -0.005),
+            dummy_he(TAU - 5e-8, 0.0),
+            dummy_he(0.0, 0.0025),
+            dummy_he(FRAC_PI_2, 0.0),
+            dummy_he(3.0 * FRAC_PI_2, 0.0),
+        ];
+        for perm in all_permutations(&[0, 1, 2, 3, 4]) {
+            let mut list = perm;
+            sort_outgoing_half_edges_ccw(&mut list, &hes);
+            assert_eq!(canonical_cyclic(&list, 0), vec![0, 1, 2, 3, 4]);
+        }
+    }
+
+    #[test]
+    fn sort_outgoing_handles_nontransitive_7e8_chain_both_normal_and_wrapped() {
+        // Non-wrapping chain: 0.0 (+0.01), 7e-8 (+0.005), 1.4e-7 (0.0), plus pi (0.0)
+        let hes_normal = vec![
+            dummy_he(0.0, 0.01),
+            dummy_he(7e-8, 0.005),
+            dummy_he(1.4e-7, 0.0),
+            dummy_he(PI, 0.0),
+        ];
+        for perm in all_permutations(&[0, 1, 2, 3]) {
+            let mut list = perm;
+            sort_outgoing_half_edges_ccw(&mut list, &hes_normal);
+            assert_eq!(canonical_cyclic(&list, 2), vec![2, 1, 0, 3]);
+        }
+
+        // Wrapped chain across 0/TAU: TAU - 7e-8 (+0.01), 0.0 (+0.005), 7e-8 (0.0), plus pi (0.0)
+        let hes_wrapped = vec![
+            dummy_he(TAU - 7e-8, 0.01),
+            dummy_he(0.0, 0.005),
+            dummy_he(7e-8, 0.0),
+            dummy_he(PI, 0.0),
+        ];
+        for perm in all_permutations(&[0, 1, 2, 3]) {
+            let mut list = perm;
+            sort_outgoing_half_edges_ccw(&mut list, &hes_wrapped);
+            assert_eq!(canonical_cyclic(&list, 2), vec![2, 1, 0, 3]);
+        }
+    }
+
+    #[test]
+    fn sort_outgoing_preserves_cyclic_angle_order_on_equal_curvature_seam() {
+        // Same curvature (0.0) within tolerance across TAU -> 0 seam, plus pi/2
+        let hes = vec![
+            dummy_he(5e-8, 0.0),
+            dummy_he(TAU - 5e-8, 0.0),
+            dummy_he(0.0, 0.0),
+            dummy_he(FRAC_PI_2, 0.0),
+        ];
+        let mut list = vec![0, 1, 2, 3];
+        sort_outgoing_half_edges_ccw(&mut list, &hes);
+        assert_eq!(canonical_cyclic(&list, 1), vec![1, 2, 0, 3]);
+    }
 }

@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use cad_sketch::{
     extract_profiles, ConstraintId, DimValue, EntityId, ExtractedProfile, SketchConstraint,
@@ -1109,4 +1109,346 @@ fn test_cw_arc_notch_and_chord_split_circle() {
     let half_area = 0.5 * PI * 100.0;
     assert!((chord_profiles[0].area_mm2 - half_area).abs() < 1e-2);
     assert!((chord_profiles[1].area_mm2 - half_area).abs() < 1e-2);
+}
+
+#[test]
+fn test_dcel_degree3_plus_x_tangent_junction_wraparound() {
+    // Degree-3 tangent junction at (0, 0) along +X (0 / 2*pi):
+    // - Arc 11: R=200 curving down (ccw=false, out_angle=0.0, kappa=-1/200)
+    // - Line 10: (0,0) -> (200, -1e-5) (out_angle=TAU-5e-8, kappa=0.0)
+    // - Arc 12: R=200 curving up (ccw=true, out_angle=0.0, kappa=+1/200)
+    let doc_deg3 = SketchDoc {
+        entities: vec![
+            pt(1, 0.0, 0.0),
+            pt(2, 200.0, -1e-5),
+            pt(3, 0.0, -200.0),
+            pt(4, 200.0, -200.0),
+            pt(5, 0.0, 200.0),
+            pt(6, 200.0, 200.0),
+            line(10, 1, 2),
+            SketchEntity::Arc {
+                id: EntityId(11),
+                center: EntityId(3),
+                start: EntityId(1),
+                end: EntityId(4),
+                ccw: false,
+                construction: false,
+            },
+            SketchEntity::Arc {
+                id: EntityId(12),
+                center: EntityId(5),
+                start: EntityId(1),
+                end: EntityId(6),
+                ccw: true,
+                construction: false,
+            },
+            line(13, 4, 2),
+            line(14, 2, 6),
+        ],
+        constraints: vec![
+            SketchConstraint::FixPoint {
+                id: ConstraintId(1),
+                point: EntityId(1),
+            },
+            SketchConstraint::FixPoint {
+                id: ConstraintId(2),
+                point: EntityId(3),
+            },
+            SketchConstraint::FixPoint {
+                id: ConstraintId(3),
+                point: EntityId(5),
+            },
+            SketchConstraint::DistanceX {
+                id: ConstraintId(4),
+                p1: EntityId(1),
+                p2: EntityId(2),
+                value: DimValue::Literal(200.0),
+            },
+            SketchConstraint::DistanceY {
+                id: ConstraintId(5),
+                p1: EntityId(1),
+                p2: EntityId(2),
+                value: DimValue::Literal(-1e-5),
+            },
+            SketchConstraint::Horizontal {
+                id: ConstraintId(6),
+                p1: EntityId(3),
+                p2: EntityId(4),
+            },
+            SketchConstraint::Horizontal {
+                id: ConstraintId(7),
+                p1: EntityId(5),
+                p2: EntityId(6),
+            },
+        ],
+    };
+
+    let rep_deg3 = SlvsSketchSolver.solve_default(&doc_deg3);
+    assert_eq!(
+        rep_deg3.status,
+        SketchSolveStatus::FullyConstrained,
+        "{rep_deg3:?}"
+    );
+    assert_eq!(rep_deg3.dof, 0);
+
+    let profiles_deg3 =
+        extract_profiles(&doc_deg3, &rep_deg3).expect("extract degree-3 +X tangent");
+    assert_eq!(profiles_deg3.len(), 2, "expected 2 minimal spandrel faces");
+    let spandrel_base = 200.0 * 200.0 - 0.25 * PI * 200.0 * 200.0;
+    let delta_tri = 0.5 * 200.0 * 1e-5;
+    assert!((profiles_deg3[0].area_mm2 - (spandrel_base + delta_tri)).abs() < 1e-3);
+    assert!((profiles_deg3[1].area_mm2 - (spandrel_base - delta_tri)).abs() < 1e-3);
+    for p in &profiles_deg3 {
+        assert!(p.profile.holes.is_empty());
+        assert_eq!(p.profile.outer.curves.len(), 3);
+    }
+}
+
+#[test]
+fn test_dcel_degree6_plus_x_tangent_junction_mixed_curvature_and_transverse() {
+    // Degree-6 junction at (0, 0) combining 4 +X tangent curves across 0/2*pi
+    // (kappa = -1/200, 0, +1/400, +1/200) and 2 transverse vertical edges (pi/2, 3*pi/2).
+    let y_shallow = 400.0 - 200.0 * 3.0_f64.sqrt();
+    let doc_deg6 = SketchDoc {
+        entities: vec![
+            pt(1, 0.0, 0.0),
+            pt(2, 200.0, -1e-5),
+            pt(3, 0.0, -200.0),
+            pt(4, 200.0, -200.0),
+            pt(5, 0.0, 200.0),
+            pt(6, 200.0, 200.0),
+            pt(7, 0.0, 400.0),
+            pt(8, 200.0, y_shallow),
+            line(10, 1, 2),
+            SketchEntity::Arc {
+                id: EntityId(11),
+                center: EntityId(3),
+                start: EntityId(1),
+                end: EntityId(4),
+                ccw: false,
+                construction: false,
+            },
+            SketchEntity::Arc {
+                id: EntityId(12),
+                center: EntityId(7),
+                start: EntityId(1),
+                end: EntityId(8),
+                ccw: true,
+                construction: false,
+            },
+            SketchEntity::Arc {
+                id: EntityId(13),
+                center: EntityId(5),
+                start: EntityId(1),
+                end: EntityId(6),
+                ccw: true,
+                construction: false,
+            },
+            line(14, 3, 1),
+            line(15, 1, 5),
+            line(16, 4, 2),
+            line(17, 2, 8),
+            line(18, 8, 6),
+            line(19, 6, 5),
+            line(20, 3, 4),
+        ],
+        constraints: vec![
+            SketchConstraint::FixPoint {
+                id: ConstraintId(1),
+                point: EntityId(1),
+            },
+            SketchConstraint::FixPoint {
+                id: ConstraintId(2),
+                point: EntityId(3),
+            },
+            SketchConstraint::FixPoint {
+                id: ConstraintId(3),
+                point: EntityId(5),
+            },
+            SketchConstraint::FixPoint {
+                id: ConstraintId(4),
+                point: EntityId(7),
+            },
+            SketchConstraint::DistanceX {
+                id: ConstraintId(5),
+                p1: EntityId(1),
+                p2: EntityId(2),
+                value: DimValue::Literal(200.0),
+            },
+            SketchConstraint::DistanceY {
+                id: ConstraintId(6),
+                p1: EntityId(1),
+                p2: EntityId(2),
+                value: DimValue::Literal(-1e-5),
+            },
+            SketchConstraint::Horizontal {
+                id: ConstraintId(7),
+                p1: EntityId(3),
+                p2: EntityId(4),
+            },
+            SketchConstraint::Horizontal {
+                id: ConstraintId(8),
+                p1: EntityId(5),
+                p2: EntityId(6),
+            },
+            SketchConstraint::Vertical {
+                id: ConstraintId(9),
+                p1: EntityId(2),
+                p2: EntityId(8),
+            },
+        ],
+    };
+
+    let rep_deg6 = SlvsSketchSolver.solve_default(&doc_deg6);
+    assert_eq!(
+        rep_deg6.status,
+        SketchSolveStatus::FullyConstrained,
+        "{rep_deg6:?}"
+    );
+    assert_eq!(rep_deg6.dof, 0);
+
+    let profiles_deg6 =
+        extract_profiles(&doc_deg6, &rep_deg6).expect("extract degree-6 +X tangent");
+    assert_eq!(
+        profiles_deg6.len(),
+        5,
+        "expected 5 partitioned faces in [0,200]x[-200,200]"
+    );
+    let spandrel_base = 200.0 * 200.0 - 0.25 * PI * 200.0 * 200.0;
+    let delta_tri = 0.5 * 200.0 * 1e-5;
+    let quarter_200 = 0.25 * PI * 200.0 * 200.0;
+    let shallow_area = 80_000.0 - 20_000.0 * 3.0_f64.sqrt() - (40_000.0 / 3.0) * PI;
+    let expected_deg6 = [
+        quarter_200,
+        quarter_200,
+        spandrel_base - delta_tri,
+        spandrel_base - shallow_area,
+        shallow_area + delta_tri,
+    ];
+    for (p, &exp) in profiles_deg6.iter().zip(&expected_deg6) {
+        assert!(
+            (p.area_mm2 - exp).abs() < 1e-2,
+            "expected area {exp:.4}, got {:.4}",
+            p.area_mm2
+        );
+    }
+}
+
+#[test]
+fn test_dcel_nontransitive_7e8_spacing_tangent_junction() {
+    // Degree-4 junction at (0, 0) with 3 outgoing edges spaced by 7e-8 rad (0.0, 7e-8, 1.4e-7)
+    // and strictly decreasing curvatures (+1/100, +1/200, 0.0) plus a vertical edge at 3*pi/2.
+    // Under naive pairwise tolerance comparison, the 3 tangent edges form a non-transitive cycle
+    // and mis-order relative to the transverse 3*pi/2 edge.
+    let theta_mid = 7e-8_f64;
+    let cx_mid = -200.0 * theta_mid.sin();
+    let cy_mid = 200.0 * theta_mid.cos();
+    let y_mid_end = cy_mid - (200.0_f64 * 200.0 - (100.0 - cx_mid).powi(2)).sqrt();
+    let doc_nontrans = SketchDoc {
+        entities: vec![
+            pt(1, 0.0, 0.0),
+            pt(2, 100.0, 1.4e-5),
+            pt(3, cx_mid, cy_mid),
+            pt(4, 100.0, y_mid_end),
+            pt(5, 0.0, 100.0),
+            pt(6, 100.0, 100.0),
+            pt(7, 0.0, -50.0),
+            pt(8, 100.0, -50.0),
+            SketchEntity::Arc {
+                id: EntityId(12),
+                center: EntityId(5),
+                start: EntityId(1),
+                end: EntityId(6),
+                ccw: true,
+                construction: false,
+            },
+            line(10, 1, 2),
+            SketchEntity::Arc {
+                id: EntityId(11),
+                center: EntityId(3),
+                start: EntityId(1),
+                end: EntityId(4),
+                ccw: true,
+                construction: false,
+            },
+            line(13, 2, 4),
+            line(14, 4, 6),
+            line(15, 7, 1),
+            line(16, 7, 8),
+            line(17, 8, 2),
+        ],
+        constraints: vec![
+            SketchConstraint::FixPoint {
+                id: ConstraintId(1),
+                point: EntityId(1),
+            },
+            SketchConstraint::FixPoint {
+                id: ConstraintId(2),
+                point: EntityId(3),
+            },
+            SketchConstraint::FixPoint {
+                id: ConstraintId(3),
+                point: EntityId(5),
+            },
+            SketchConstraint::FixPoint {
+                id: ConstraintId(8),
+                point: EntityId(7),
+            },
+            SketchConstraint::FixPoint {
+                id: ConstraintId(9),
+                point: EntityId(8),
+            },
+            SketchConstraint::DistanceX {
+                id: ConstraintId(4),
+                p1: EntityId(1),
+                p2: EntityId(2),
+                value: DimValue::Literal(100.0),
+            },
+            SketchConstraint::DistanceY {
+                id: ConstraintId(5),
+                p1: EntityId(1),
+                p2: EntityId(2),
+                value: DimValue::Literal(1.4e-5),
+            },
+            SketchConstraint::Vertical {
+                id: ConstraintId(6),
+                p1: EntityId(2),
+                p2: EntityId(4),
+            },
+            SketchConstraint::Horizontal {
+                id: ConstraintId(7),
+                p1: EntityId(5),
+                p2: EntityId(6),
+            },
+        ],
+    };
+
+    let rep_nontrans = SlvsSketchSolver.solve_default(&doc_nontrans);
+    assert_eq!(
+        rep_nontrans.status,
+        SketchSolveStatus::FullyConstrained,
+        "{rep_nontrans:?}"
+    );
+    assert_eq!(rep_nontrans.dof, 0);
+
+    let profiles_nontrans =
+        extract_profiles(&doc_nontrans, &rep_nontrans).expect("extract 7e-8 spaced junction");
+    assert_eq!(profiles_nontrans.len(), 3, "expected 3 minimal faces");
+    let area_under_r100 = 100.0 * 100.0 - 0.25 * PI * 100.0 * 100.0;
+    let a_start = (-cy_mid).atan2(-cx_mid);
+    let a_end = (y_mid_end - cy_mid).atan2(100.0 - cx_mid);
+    let sweep = (a_end - a_start).rem_euclid(TAU);
+    let area_under_r200 =
+        0.5 * (100.0 * y_mid_end - 200.0 * 200.0 * (sweep - sweep.sin())) - 0.5 * 100.0 * 1.4e-5;
+    let upper_spandrel = (area_under_r100 - 0.5 * 100.0 * 1.4e-5) - area_under_r200;
+    let bottom_box = 100.0 * 50.0 + 0.5 * 100.0 * 1.4e-5;
+    let expected = [bottom_box, upper_spandrel, area_under_r200];
+    for (p, &exp) in profiles_nontrans.iter().zip(&expected) {
+        assert!(
+            (p.area_mm2 - exp).abs() < 1e-2,
+            "got {:.4} vs {:.4}",
+            p.area_mm2,
+            exp
+        );
+    }
 }
