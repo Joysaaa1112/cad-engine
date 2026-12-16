@@ -224,6 +224,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-doc"
+version = "0.1.0"
+dependencies = [
+ "cad-feature",
+ "cad-kernel-occt",
+ "cad-sketch",
+ "cad-tnp",
+ "cad-types",
+ "dashmap",
+ "schemars",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "cad-feature"
 version = "0.1.0"
 dependencies = [
