@@ -69,10 +69,10 @@ void ensure_occt_stdio_hygiene() noexcept {
     static std::once_flag flag;
     std::call_once(flag, []() noexcept {
         try {
-            const occ::handle<Message_Messenger>& messenger = Message::DefaultMessenger();
+            const opencascade::handle<Message_Messenger>& messenger = Message::DefaultMessenger();
             if (!messenger.IsNull()) {
                 messenger->ChangePrinters().Clear();
-                occ::handle<Message_PrinterOStream> err_printer =
+                opencascade::handle<Message_PrinterOStream> err_printer =
                     new Message_PrinterOStream("cerr", false, Message_Warning);
                 err_printer->SetToColorize(false);
                 messenger->AddPrinter(err_printer);
@@ -370,7 +370,7 @@ void tessellate(
         for (int f = 1; f <= faces.Extent(); ++f) {
             const TopoDS_Face& face = TopoDS::Face(faces(f));
             TopLoc_Location loc;
-            occ::handle<Poly_Triangulation> tri = BRep_Tool::Triangulation(face, loc);
+            opencascade::handle<Poly_Triangulation> tri = BRep_Tool::Triangulation(face, loc);
 
             const auto start_tri = static_cast<std::uint32_t>(out_mesh.indices.size() / 3);
             std::uint32_t tri_count = 0;

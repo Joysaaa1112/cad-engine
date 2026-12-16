@@ -4,6 +4,7 @@
 
 #include <Standard_ErrorHandler.hxx>
 #include <Standard_Failure.hxx>
+#include <Standard_Version.hxx>
 
 #include <cstdint>
 #include <exception>
@@ -36,6 +37,20 @@ inline void clear_status(Status& status) noexcept {
     status.message = rust::String();
 }
 
+inline const char* occt_failure_message(const Standard_Failure& e) noexcept {
+#if defined(OCC_VERSION_HEX) && OCC_VERSION_HEX >= 0x080000
+    const char* msg = e.what();
+    return (msg != nullptr && msg[0] != '\0') ? msg : e.ExceptionType();
+#else
+    const char* msg = e.GetMessageString();
+    if (msg != nullptr && msg[0] != '\0') {
+        return msg;
+    }
+    const auto& type = e.DynamicType();
+    return !type.IsNull() ? type->Name() : "Standard_Failure";
+#endif
+}
+
 } // namespace cad::occt_shim
 
 #define SHIM_TRY_BEGIN \
@@ -44,11 +59,10 @@ inline void clear_status(Status& status) noexcept {
 
 #define SHIM_TRY_END(status)                                                      \
     } catch (const Standard_Failure& e) {                                         \
-        const char* msg = e.what();                                               \
         ::cad::occt_shim::set_status(                                             \
             (status),                                                             \
             ::cad::occt_shim::ShimErrorCode::OcctFailure,                         \
-            (msg != nullptr && msg[0] != '\0') ? msg : e.ExceptionType());        \
+            ::cad::occt_shim::occt_failure_message(e));                           \
     } catch (const std::exception& e) {                                           \
         const char* msg = e.what();                                               \
         ::cad::occt_shim::set_status(                                             \
