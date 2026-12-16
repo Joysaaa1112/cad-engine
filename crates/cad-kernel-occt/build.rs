@@ -56,11 +56,17 @@ fn main() {
     println!("cargo:rerun-if-changed=../../cpp/occt-shim/include/shim_common.hpp");
     println!("cargo:rerun-if-changed=../../cpp/occt-shim/include/shim_brep.hpp");
     println!("cargo:rerun-if-changed=../../cpp/occt-shim/src/shim_brep.cpp");
+    println!("cargo:rerun-if-changed=../../cpp/occt-shim/include/shim_ops.hpp");
+    println!("cargo:rerun-if-changed=../../cpp/occt-shim/src/shim_ops.cpp");
+    println!("cargo:rerun-if-changed=../../cpp/occt-shim/include/shim_topology.hpp");
+    println!("cargo:rerun-if-changed=../../cpp/occt-shim/src/shim_topology.cpp");
 
     let (occt_include, occt_lib) = resolve_occt_paths();
 
     cxx_build::bridge("src/ffi.rs")
         .file("../../cpp/occt-shim/src/shim_brep.cpp")
+        .file("../../cpp/occt-shim/src/shim_ops.cpp")
+        .file("../../cpp/occt-shim/src/shim_topology.cpp")
         .include("../../cpp/occt-shim/include")
         .include(&occt_include)
         .flag_if_supported("/std:c++20")
@@ -83,6 +89,8 @@ fn main() {
         "TKBO",
         "TKBool",
         "TKFillet",
+        "TKOffset",
+        "TKFeat",
         "TKMesh",
         "TKShHealing",
         "TKXSBase",

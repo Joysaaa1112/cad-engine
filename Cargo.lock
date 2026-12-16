@@ -224,6 +224,9 @@ dependencies = [
  "cad-types",
  "cxx",
  "cxx-build",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -3,6 +3,7 @@
 #include "shim_common.hpp"
 
 #include <BRepAdaptor_Curve.hxx>
+#include <BRepBuilderAPI_MakeShape.hxx>
 #include <BRepCheck_Analyzer.hxx>
 #include <BRepFilletAPI_MakeFillet.hxx>
 #include <BRepGProp.hxx>
@@ -54,51 +55,9 @@ namespace cad::occt_shim {
 
 namespace {
 
-using ShapeIndexedMap = NCollection_IndexedMap<TopoDS_Shape, TopTools_ShapeMapHasher>;
-using ShapeAncestorsMap = NCollection_IndexedDataMap<
-    TopoDS_Shape,
-    NCollection_List<TopoDS_Shape>,
-    TopTools_ShapeMapHasher>;
-
 std::mutex& step_io_mutex() noexcept {
     static std::mutex mutex;
     return mutex;
-}
-
-void ensure_occt_stdio_hygiene() noexcept {
-    static std::once_flag flag;
-    std::call_once(flag, []() noexcept {
-        try {
-            const opencascade::handle<Message_Messenger>& messenger = Message::DefaultMessenger();
-            if (!messenger.IsNull()) {
-                messenger->ChangePrinters().Clear();
-                opencascade::handle<Message_PrinterOStream> err_printer =
-                    new Message_PrinterOStream("cerr", false, Message_Warning);
-                err_printer->SetToColorize(false);
-                messenger->AddPrinter(err_printer);
-            }
-        } catch (...) {
-        }
-    });
-}
-
-std::vector<std::uint32_t> collect_mapped_face_indices(
-    const NCollection_List<TopoDS_Shape>& shapes,
-    const ShapeIndexedMap& output_faces) {
-    std::vector<std::uint32_t> indices;
-    for (const TopoDS_Shape& item : shapes) {
-        if (item.ShapeType() != TopAbs_FACE) {
-            continue;
-        }
-        const int out_idx = output_faces.FindIndex(item);
-        if (out_idx > 0) {
-            const auto zero_idx = static_cast<std::uint32_t>(out_idx - 1);
-            if (std::find(indices.begin(), indices.end(), zero_idx) == indices.end()) {
-                indices.push_back(zero_idx);
-            }
-        }
-    }
-    return indices;
 }
 
 bool find_first_adjacent_face_index(
@@ -120,8 +79,96 @@ bool find_first_adjacent_face_index(
     return false;
 }
 
-void append_generated_entries_from_subshapes(
-    BRepFilletAPI_MakeFillet& builder,
+} // namespace
+
+void ensure_occt_stdio_hygiene() noexcept {
+    static std::once_flag flag;
+    std::call_once(flag, []() noexcept {
+        try {
+            const opencascade::handle<Message_Messenger>& messenger = Message::DefaultMessenger();
+            if (!messenger.IsNull()) {
+                messenger->ChangePrinters().Clear();
+                opencascade::handle<Message_PrinterOStream> err_printer =
+                    new Message_PrinterOStream("cerr", false, Message_Warning);
+                err_printer->SetToColorize(false);
+                messenger->AddPrinter(err_printer);
+            }
+        } catch (...) {
+        }
+    });
+}
+
+std::vector<std::uint32_t> collect_mapped_shape_indices(
+    const NCollection_List<TopoDS_Shape>& shapes,
+    const ShapeIndexedMap& output_map,
+    TopAbs_ShapeEnum expected_type) {
+    std::vector<std::uint32_t> indices;
+    for (const TopoDS_Shape& item : shapes) {
+        if (item.ShapeType() != expected_type) {
+            continue;
+        }
+        const int out_idx = output_map.FindIndex(item);
+        if (out_idx > 0) {
+            const auto zero_idx = static_cast<std::uint32_t>(out_idx - 1);
+            if (std::find(indices.begin(), indices.end(), zero_idx) == indices.end()) {
+                indices.push_back(zero_idx);
+            }
+        }
+    }
+    return indices;
+}
+
+void extract_face_history(
+    BRepBuilderAPI_MakeShape& builder,
+    const ShapeIndexedMap& input_faces,
+    const ShapeIndexedMap& output_faces,
+    bool include_unmodified_identity,
+    rust::Vec<ShimHistoryEntry>& out_history) {
+    for (int i = 1; i <= input_faces.Extent(); ++i) {
+        const TopoDS_Shape& in_face = input_faces(i);
+        const auto src_idx = static_cast<std::uint32_t>(i - 1);
+
+        if (builder.IsDeleted(in_face)) {
+            ShimHistoryEntry entry{};
+            entry.kind = ShimHistoryKind::Deleted;
+            entry.source_face_index = src_idx;
+            out_history.push_back(std::move(entry));
+            continue;
+        }
+
+        auto modified = collect_mapped_shape_indices(builder.Modified(in_face), output_faces, TopAbs_FACE);
+        if (modified.empty() && include_unmodified_identity) {
+            const int out_idx = output_faces.FindIndex(in_face);
+            if (out_idx > 0) {
+                modified.push_back(static_cast<std::uint32_t>(out_idx - 1));
+            }
+        }
+        if (!modified.empty()) {
+            ShimHistoryEntry entry{};
+            entry.kind = ShimHistoryKind::Modified;
+            entry.source_face_index = src_idx;
+            for (const std::uint32_t target : modified) {
+                entry.target_face_indices.push_back(target);
+            }
+            out_history.push_back(std::move(entry));
+        }
+
+        const auto generated_from_face =
+            collect_mapped_shape_indices(builder.Generated(in_face), output_faces, TopAbs_FACE);
+        if (!generated_from_face.empty()) {
+            ShimHistoryEntry entry{};
+            entry.kind = ShimHistoryKind::Generated;
+            entry.source_face_index = src_idx;
+            for (const std::uint32_t target : generated_from_face) {
+                entry.target_face_indices.push_back(target);
+            }
+            out_history.push_back(std::move(entry));
+        }
+    }
+}
+
+void append_generated_face_entries_from_subshapes(
+    BRepBuilderAPI_MakeShape& builder,
     const ShapeIndexedMap& subshapes,
     const ShapeAncestorsMap& subshape_to_faces,
     const ShapeIndexedMap& input_faces,
@@ -129,7 +176,8 @@ void append_generated_entries_from_subshapes(
     rust::Vec<ShimHistoryEntry>& out_history) {
     for (int i = 1; i <= subshapes.Extent(); ++i) {
         const TopoDS_Shape& sub = subshapes(i);
-        const auto generated = collect_mapped_face_indices(builder.Generated(sub), output_faces);
+        const auto generated =
+            collect_mapped_shape_indices(builder.Generated(sub), output_faces, TopAbs_FACE);
         if (generated.empty()) {
             continue;
         }
@@ -146,8 +194,6 @@ void append_generated_entries_from_subshapes(
         out_history.push_back(std::move(entry));
     }
 }
-
-} // namespace
 
 std::unique_ptr<OcctShapeWrap> make_box(
     double dx,
@@ -275,44 +321,10 @@ std::unique_ptr<OcctShapeWrap> fillet_all_edges(
             return nullptr;
         }
 
-        for (int i = 1; i <= input_faces.Extent(); ++i) {
-            const TopoDS_Shape& in_face = input_faces(i);
-            const auto src_idx = static_cast<std::uint32_t>(i - 1);
-
-            if (builder.IsDeleted(in_face)) {
-                ShimHistoryEntry entry{};
-                entry.kind = ShimHistoryKind::Deleted;
-                entry.source_face_index = src_idx;
-                out_history.push_back(std::move(entry));
-                continue;
-            }
-
-            const auto modified = collect_mapped_face_indices(builder.Modified(in_face), output_faces);
-            if (!modified.empty()) {
-                ShimHistoryEntry entry{};
-                entry.kind = ShimHistoryKind::Modified;
-                entry.source_face_index = src_idx;
-                for (const std::uint32_t target : modified) {
-                    entry.target_face_indices.push_back(target);
-                }
-                out_history.push_back(std::move(entry));
-            }
-
-            const auto generated_from_face = collect_mapped_face_indices(builder.Generated(in_face), output_faces);
-            if (!generated_from_face.empty()) {
-                ShimHistoryEntry entry{};
-                entry.kind = ShimHistoryKind::Generated;
-                entry.source_face_index = src_idx;
-                for (const std::uint32_t target : generated_from_face) {
-                    entry.target_face_indices.push_back(target);
-                }
-                out_history.push_back(std::move(entry));
-            }
-        }
-
-        append_generated_entries_from_subshapes(
+        extract_face_history(builder, input_faces, output_faces, false, out_history);
+        append_generated_face_entries_from_subshapes(
             builder, input_edges, edge_to_faces, input_faces, output_faces, out_history);
-        append_generated_entries_from_subshapes(
+        append_generated_face_entries_from_subshapes(
             builder, input_vertices, vertex_to_faces, input_faces, output_faces, out_history);
 
         return std::make_unique<OcctShapeWrap>(OcctShapeWrap{std::move(result)});
