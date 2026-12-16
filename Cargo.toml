@@ -7,6 +7,7 @@ members = [
     "crates/cad-tnp",
     "crates/cad-feature",
     "crates/cad-doc",
+    "crates/cad-render",
     "crates/cad-mcp",
     "crates/cad-cli",
 ]
