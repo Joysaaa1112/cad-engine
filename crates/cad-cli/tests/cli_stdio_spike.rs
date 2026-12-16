@@ -131,12 +131,52 @@ fn test_stdio_mcp_framing_has_zero_stdout_noise_and_exports_step() {
     assert!(tool_names.contains(&"spike_export_step"));
     assert!(tool_names.contains(&"spike_doc_list"));
 
-    let t_create = Instant::now();
     send_line(
         &mut stdin,
         &json!({
             "jsonrpc": "2.0",
             "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "spike_create_filleted_box",
+                "arguments": {
+                    "dx": 10.0,
+                    "dy": 10.0,
+                    "dz": 10.0,
+                    "fillet_radius": 999.0
+                }
+            }
+        }),
+    );
+    let err_resp = read_response_for_id(&mut stdout_reader, 3, &mut stdout_lines);
+    assert_eq!(
+        err_resp["result"]["isError"],
+        json!(true),
+        "expected isError=true for invalid fillet radius: {err_resp}"
+    );
+    let err_text = err_resp["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("expected error text content in tool result: {err_resp}"));
+    let err_payload: Value = serde_json::from_str(err_text)
+        .unwrap_or_else(|e| panic!("expected structured KernelError JSON ({e}): {err_text}"));
+    assert!(
+        err_payload["code"].is_string(),
+        "expected KernelError code in {err_payload}"
+    );
+    assert!(
+        !err_payload["message"]
+            .as_str()
+            .unwrap_or_default()
+            .is_empty(),
+        "expected non-empty KernelError message in {err_payload}"
+    );
+
+    let t_create = Instant::now();
+    send_line(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 4,
             "method": "tools/call",
             "params": {
                 "name": "spike_create_filleted_box",
@@ -149,7 +189,7 @@ fn test_stdio_mcp_framing_has_zero_stdout_noise_and_exports_step() {
             }
         }),
     );
-    let create_resp = read_response_for_id(&mut stdout_reader, 3, &mut stdout_lines);
+    let create_resp = read_response_for_id(&mut stdout_reader, 4, &mut stdout_lines);
     let create_elapsed = t_create.elapsed();
     assert!(
         create_elapsed < Duration::from_millis(2000),
@@ -168,7 +208,7 @@ fn test_stdio_mcp_framing_has_zero_stdout_noise_and_exports_step() {
         &mut stdin,
         &json!({
             "jsonrpc": "2.0",
-            "id": 4,
+            "id": 5,
             "method": "tools/call",
             "params": {
                 "name": "spike_export_step",
@@ -179,7 +219,7 @@ fn test_stdio_mcp_framing_has_zero_stdout_noise_and_exports_step() {
             }
         }),
     );
-    let export_resp = read_response_for_id(&mut stdout_reader, 4, &mut stdout_lines);
+    let export_resp = read_response_for_id(&mut stdout_reader, 5, &mut stdout_lines);
     let export_elapsed = t_export.elapsed();
     assert!(
         export_elapsed < Duration::from_millis(2000),
@@ -212,8 +252,8 @@ fn test_stdio_mcp_framing_has_zero_stdout_noise_and_exports_step() {
     }
 
     assert!(
-        stdout_lines.len() >= 4,
-        "expected at least 4 JSON-RPC responses on stdout, got {}",
+        stdout_lines.len() >= 5,
+        "expected at least 5 JSON-RPC responses on stdout, got {}",
         stdout_lines.len()
     );
 
