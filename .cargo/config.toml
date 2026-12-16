@@ -1,0 +1,4 @@
+[env]
+# Work around bindgen 0.64 + libclang >= 18 skipping extern "C" LinkageSpec blocks
+# when parsing solvespace/include/slvs.h in C++ mode.
+BINDGEN_EXTRA_CLANG_ARGS = "-x c -std=c11"

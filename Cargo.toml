@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/cad-types",
     "crates/cad-kernel-occt",
+    "crates/cad-sketch",
 ]
 
 [workspace.package]

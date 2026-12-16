@@ -1,0 +1,9 @@
+[package]
+name = "cad-sketch"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cad-types = { path = "../cad-types" }
+serde.workspace = true
+slvs = "0.6"
