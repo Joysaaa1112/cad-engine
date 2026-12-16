@@ -1,0 +1,11 @@
+[package]
+name = "cad-tnp"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cad-kernel-occt = { path = "../cad-kernel-occt" }
+cad-types = { path = "../cad-types" }
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true

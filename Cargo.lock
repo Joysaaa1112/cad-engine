@@ -260,6 +260,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "cad-tnp"
+version = "0.1.0"
+dependencies = [
+ "cad-kernel-occt",
+ "cad-types",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cad-types"
 version = "0.1.0"
 dependencies = [

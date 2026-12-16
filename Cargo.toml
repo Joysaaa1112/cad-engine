@@ -4,6 +4,7 @@ members = [
     "crates/cad-types",
     "crates/cad-kernel-occt",
     "crates/cad-sketch",
+    "crates/cad-tnp",
     "crates/cad-mcp",
     "crates/cad-cli",
 ]
