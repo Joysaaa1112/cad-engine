@@ -751,14 +751,7 @@ fn resolve_plane_ref_preview(
             Ok((plane, None))
         }
         PlaneRef::PlanarFace(selector) => {
-            if let TopoSelector::Semantic(sel) = selector {
-                if sel.kind != TopoKind::Face {
-                    return Err(DocError::InvalidInput(format!(
-                        "PlanarFace selector on feature '{feature_id}' must query TopoKind::Face, got {:?}",
-                        sel.kind
-                    )));
-                }
-            }
+            validate_face_selector(selector, feature_id)?;
             let body = state.primary_or_active_body(feature_id)?;
             let was_semantic = matches!(selector, TopoSelector::Semantic(_));
             let resolved =
@@ -769,11 +762,26 @@ fn resolve_plane_ref_preview(
                     "PlanarFace selector matched zero faces on feature '{feature_id}'"
                 ))
             })?;
+            if let TopoSelector::ByRef(r) = selector {
+                let matches_face_name = body.topo_map.face_name(face_idx).is_some_and(|name| {
+                    *name == r.stable_id || name.stable_hash() == r.stable_id.stable_hash()
+                });
+                if !matches_face_name {
+                    return Err(DocError::InvalidInput(format!(
+                        "PlanarFace ByRef selector on feature '{feature_id}' resolved to non-face entity {face_idx}"
+                    )));
+                }
+            }
             let sig = body.topo_map.face_signature(face_idx).ok_or_else(|| {
                 DocError::InvalidInput(format!(
                     "selected face {face_idx} missing from TopoMap on feature '{feature_id}'"
                 ))
             })?;
+            if sig.kind != TopoKind::Face {
+                return Err(DocError::InvalidInput(format!(
+                    "selected topology entity {face_idx} on feature '{feature_id}' is not a face"
+                )));
+            }
             if sig.surface_kind != Some(SurfaceKind::Plane) {
                 return Err(DocError::InvalidInput(format!(
                     "selected face {face_idx} on feature '{feature_id}' is not planar (surface={:?})",
@@ -835,30 +843,52 @@ fn resolve_edges_preview(
     Ok((edge_indices, new_selectors, pinned_count))
 }
 
+fn validate_face_selector(sel: &TopoSelector, feature_id: &FeatureId) -> Result<(), DocError> {
+    validate_selector_kind(sel, TopoKind::Face, feature_id, "PlanarFace")
+}
+
 fn validate_edge_selector(sel: &TopoSelector, feature_id: &FeatureId) -> Result<(), DocError> {
+    validate_selector_kind(sel, TopoKind::Edge, feature_id, "edge")
+}
+
+fn validate_selector_kind(
+    sel: &TopoSelector,
+    expected: TopoKind,
+    feature_id: &FeatureId,
+    label: &str,
+) -> Result<(), DocError> {
     match sel {
         TopoSelector::Semantic(s) => {
-            if s.kind != TopoKind::Edge {
+            if s.kind != expected {
                 return Err(DocError::InvalidInput(format!(
-                    "edge selector on feature '{feature_id}' must query TopoKind::Edge, got {:?}",
+                    "{label} selector on feature '{feature_id}' must query {expected:?}, got {:?}",
                     s.kind
                 )));
             }
         }
         TopoSelector::ByRef(r) => {
-            let is_edge_role = matches!(
-                r.stable_id.role,
-                TopoRole::DerivedEdge { .. }
-                    | TopoRole::BoundaryEdge { .. }
-                    | TopoRole::Imported(_)
+            let role_matches = matches!(
+                (&r.stable_id.role, expected),
+                (
+                    TopoRole::TopCap
+                        | TopoRole::BottomCap
+                        | TopoRole::SideFace { .. }
+                        | TopoRole::RevolveStartCap
+                        | TopoRole::RevolveEndCap
+                        | TopoRole::RevolveSideFace { .. }
+                        | TopoRole::FilletFace { .. }
+                        | TopoRole::ChamferFace { .. }
+                        | TopoRole::BooleanFace { .. },
+                    TopoKind::Face,
+                ) | (
+                    TopoRole::DerivedEdge { .. } | TopoRole::BoundaryEdge { .. },
+                    TopoKind::Edge,
+                ) | (TopoRole::Imported(_), TopoKind::Face | TopoKind::Edge)
             );
-            let hint_is_edge = r
-                .fallback_hint
-                .as_ref()
-                .is_none_or(|h| h.kind == TopoKind::Edge);
-            if !is_edge_role || !hint_is_edge {
+            let hint_matches = r.fallback_hint.as_ref().is_none_or(|h| h.kind == expected);
+            if !role_matches || !hint_matches {
                 return Err(DocError::InvalidInput(format!(
-                    "ByRef selector on feature '{feature_id}' does not reference an edge"
+                    "{label} ByRef selector on feature '{feature_id}' does not match {expected:?}"
                 )));
             }
         }
@@ -1205,4 +1235,94 @@ fn sketch_doc_param_names(doc: &SketchDoc) -> BTreeSet<String> {
     }
 
     names
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cad_types::{CurveKind, GeomSignature, TopoName, TopoRef};
+
+    #[test]
+    fn planar_face_rejects_imported_edge_via_resolve_ref_fallback() {
+        let part_id = PartId("p-imported-fallback".to_string());
+        let feature_id = FeatureId("sk_imported".to_string());
+
+        let face_sig = GeomSignature {
+            kind: TopoKind::Face,
+            surface_kind: Some(SurfaceKind::Plane),
+            curve_kind: None,
+            dihedral: None,
+            normal_or_axis: Some([0.0, 0.0, 1.0]),
+            centroid: [0.0, 0.0, 10.0],
+            measure: 100.0,
+            radius: None,
+            bbox_min: [0.0, 0.0, 10.0],
+            bbox_max: [10.0, 10.0, 10.0],
+        };
+        let edge_sig = GeomSignature {
+            kind: TopoKind::Edge,
+            surface_kind: None,
+            curve_kind: Some(CurveKind::Line),
+            dihedral: Some(cad_types::DihedralKind::Convex),
+            normal_or_axis: Some([1.0, 0.0, 0.0]),
+            centroid: [5.0, 0.0, 10.0],
+            measure: 10.0,
+            radius: None,
+            bbox_min: [0.0, 0.0, 10.0],
+            bbox_max: [10.0, 0.0, 10.0],
+        };
+
+        let face_name = TopoName {
+            origin_feature: FeatureId("import_1".to_string()),
+            role: TopoRole::Imported(111),
+            history_ops: Vec::new(),
+            disambiguator: 0,
+        };
+        let edge_name = TopoName {
+            origin_feature: FeatureId("import_1".to_string()),
+            role: TopoRole::Imported(222),
+            history_ops: Vec::new(),
+            disambiguator: 0,
+        };
+
+        let topo_json = serde_json::json!({
+            "faces": {
+                "0": {
+                    "name": face_name,
+                    "signature": face_sig,
+                }
+            },
+            "edges": {
+                "0": {
+                    "name": edge_name,
+                    "signature": edge_sig,
+                    "adjacent_faces": [],
+                }
+            }
+        });
+        let topo_map: TopoMap =
+            serde_json::from_value(topo_json).expect("TopoMap JSON fixture should deserialize");
+
+        let shape = OcctShape::make_box(10.0, 10.0, 10.0).expect("make_box should succeed");
+        let mut state = EvalState::default();
+        state.bodies.insert(
+            "body_0".to_string(),
+            CachedBody::new(shape, topo_map, Plane3D::xy()),
+        );
+        state.primary_body = Some("body_0".to_string());
+
+        let imported_edge_ref_without_hint = TopoRef {
+            part_id: part_id.clone(),
+            stable_id: edge_name,
+            fallback_hint: None,
+            selector_origin: None,
+        };
+        let plane_ref = PlaneRef::PlanarFace(TopoSelector::ByRef(imported_edge_ref_without_hint));
+
+        let res = resolve_plane_ref_preview(&part_id, &plane_ref, &feature_id, "support", &state);
+        assert!(
+            matches!(res, Err(DocError::InvalidInput(_))),
+            "expected Imported edge resolved via resolve_ref fallback to fail with InvalidInput, got {res:?}"
+        );
+    }
 }

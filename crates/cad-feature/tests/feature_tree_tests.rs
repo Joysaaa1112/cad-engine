@@ -13,7 +13,7 @@ use cad_sketch::{
 };
 use cad_types::{
     AxisDirection, CurveKind, DihedralKind, DocError, FeatureId, PartId, RankOrder,
-    SemanticSelector, SurfaceKind, TopoKind, TopoSelector,
+    SemanticSelector, SurfaceKind, TopoKind, TopoName, TopoRef, TopoRole, TopoSelector,
 };
 
 fn assert_send_sync<T: Send + Sync>() {}
@@ -999,4 +999,167 @@ fn test_cache_eviction_and_validation_errors() {
         ),
         Err(DocError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn test_planar_face_rejects_non_face_by_ref_selectors() {
+    let params = ParamTable::default();
+    let mut cache = FeatureSnapshotCache::default();
+
+    let mut rect_sk = SketchDoc::default();
+    rect_sk.expand_macro(&SketchMacro::RectangleCorner {
+        x0: 0.0,
+        y0: 0.0,
+        width: DimValue::Literal(10.0),
+        height: DimValue::Literal(10.0),
+        construction: false,
+    });
+
+    let part_id = PartId("p-planar-byref-err".to_string());
+    let mut base_tree = PartTree {
+        part_id: part_id.clone(),
+        name: "PlanarByRefErr".to_string(),
+        features: vec![
+            FeatureNode {
+                id: FeatureId("sk_base".to_string()),
+                name: "Base Sketch".to_string(),
+                kind: FeatureKind::Sketch {
+                    support: SketchSupport::Plane(PlaneRef::StandardXY),
+                    doc: rect_sk.clone(),
+                },
+                suppressed: false,
+            },
+            FeatureNode {
+                id: FeatureId("boss".to_string()),
+                name: "Boss".to_string(),
+                kind: FeatureKind::Extrude {
+                    sketch_id: FeatureId("sk_base".to_string()),
+                    profile_id: None,
+                    depth: ExprOrVal::Value(10.0),
+                    operation: ExtrudeOp::Boss,
+                    symmetric: false,
+                    flip_direction: false,
+                    target_body: None,
+                },
+                suppressed: false,
+            },
+        ],
+        rollback_cursor: None,
+    };
+
+    let base_eval = rebuild_part(&mut base_tree, &params, &SlvsSketchSolver, &mut cache)
+        .expect("base boss build should succeed");
+    let topo_map = &base_eval.bodies["body_0"].topo_map;
+
+    let (_, derived_edge_ref, edge_sig) = topo_map
+        .all_edges(&part_id)
+        .into_iter()
+        .find(|(idx, r, _)| {
+            (*idx as usize) < topo_map.face_count()
+                && matches!(r.stable_id.role, TopoRole::DerivedEdge { .. })
+        })
+        .expect("expected a DerivedEdge with index colliding with a valid face index");
+
+    let mut derived_edge_no_hint = derived_edge_ref.clone();
+    derived_edge_no_hint.fallback_hint = None;
+
+    let boundary_edge_ref = TopoRef {
+        part_id: part_id.clone(),
+        stable_id: TopoName {
+            origin_feature: FeatureId("boss".to_string()),
+            role: TopoRole::BoundaryEdge {
+                face_hash: 0xdead_beef,
+            },
+            history_ops: Vec::new(),
+            disambiguator: 0,
+        },
+        fallback_hint: None,
+        selector_origin: None,
+    };
+
+    let imported_edge_with_hint = TopoRef {
+        part_id: part_id.clone(),
+        stable_id: TopoName {
+            origin_feature: FeatureId("import_1".to_string()),
+            role: TopoRole::Imported(0x1234_5678),
+            history_ops: Vec::new(),
+            disambiguator: 0,
+        },
+        fallback_hint: Some(edge_sig.clone()),
+        selector_origin: None,
+    };
+
+    let (_, mut face_with_edge_hint, _) = topo_map
+        .all_faces(&part_id)
+        .into_iter()
+        .find(|(_, _, sig)| sig.surface_kind == Some(SurfaceKind::Plane))
+        .expect("expected at least one planar face");
+    face_with_edge_hint.fallback_hint = Some(edge_sig);
+
+    let bad_refs = [
+        ("derived_edge_with_hint", derived_edge_ref),
+        ("derived_edge_without_hint", derived_edge_no_hint),
+        ("boundary_edge_missing", boundary_edge_ref),
+        ("imported_with_edge_hint", imported_edge_with_hint),
+        ("face_role_with_edge_hint", face_with_edge_hint),
+    ];
+
+    for (label, bad_ref) in bad_refs {
+        let mut sketch_tree = base_tree.clone();
+        sketch_tree.features.push(FeatureNode {
+            id: FeatureId("sk_on_edge".to_string()),
+            name: "Bad Sketch".to_string(),
+            kind: FeatureKind::Sketch {
+                support: SketchSupport::Plane(PlaneRef::PlanarFace(TopoSelector::ByRef(
+                    bad_ref.clone(),
+                ))),
+                doc: rect_sk.clone(),
+            },
+            suppressed: false,
+        });
+        let res = rebuild_part(&mut sketch_tree, &params, &SlvsSketchSolver, &mut cache);
+        assert!(
+            matches!(res, Err(DocError::InvalidInput(_))),
+            "{label}: expected Sketch PlanarFace to reject non-face ByRef with InvalidInput, got {res:?}"
+        );
+
+        let mut datum_tree = base_tree.clone();
+        datum_tree.features.push(FeatureNode {
+            id: FeatureId("datum_on_edge".to_string()),
+            name: "Bad Datum".to_string(),
+            kind: FeatureKind::DatumPlane(DatumPlaneSpec::Offset {
+                base: PlaneRef::PlanarFace(TopoSelector::ByRef(bad_ref)),
+                distance: ExprOrVal::Value(5.0),
+            }),
+            suppressed: false,
+        });
+        let datum_res = rebuild_part(&mut datum_tree, &params, &SlvsSketchSolver, &mut cache);
+        assert!(
+            matches!(datum_res, Err(DocError::InvalidInput(_))),
+            "{label}: expected DatumPlane PlanarFace to reject non-face ByRef with InvalidInput, got {datum_res:?}"
+        );
+    }
+
+    // Sanity check: a valid planar face ByRef still succeeds.
+    let (_, valid_face_ref, _) = topo_map
+        .all_faces(&part_id)
+        .into_iter()
+        .find(|(_, _, sig)| sig.surface_kind == Some(SurfaceKind::Plane))
+        .expect("expected planar face");
+    let mut valid_tree = base_tree;
+    valid_tree.features.push(FeatureNode {
+        id: FeatureId("sk_on_face".to_string()),
+        name: "Valid Sketch".to_string(),
+        kind: FeatureKind::Sketch {
+            support: SketchSupport::Plane(PlaneRef::PlanarFace(TopoSelector::ByRef(
+                valid_face_ref,
+            ))),
+            doc: rect_sk,
+        },
+        suppressed: false,
+    });
+    assert!(
+        rebuild_part(&mut valid_tree, &params, &SlvsSketchSolver, &mut cache).is_ok(),
+        "valid planar face ByRef should continue to succeed"
+    );
 }
