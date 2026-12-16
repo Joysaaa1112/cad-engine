@@ -1,5 +1,6 @@
 /target
 /.superpowers/
+/.worktrees/
 /.cache/
 *.step
 *.stl
