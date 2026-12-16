@@ -1,11 +1,12 @@
 use std::collections::HashMap;
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{ConstraintId, EntityId, SketchDoc};
 
 /// Classification of the constraint system after running a [`SketchSolver`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum SketchSolveStatus {
     /// System converged with zero remaining degrees of freedom (`dof == 0`).
     FullyConstrained,
@@ -20,16 +21,22 @@ pub enum SketchSolveStatus {
 }
 
 /// Output of solving a [`SketchDoc`], independent of the underlying solver backend.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SketchSolveReport {
     pub status: SketchSolveStatus,
     pub dof: i32,
     pub conflicting_constraints: Vec<ConstraintId>,
     pub solved_points: HashMap<EntityId, [f64; 2]>,
+    pub solved_radii: HashMap<EntityId, f64>,
 }
 
 /// Backend-agnostic 2D sketch constraint solver boundary.
 pub trait SketchSolver: Send + Sync {
-    /// Solves the given 2D [`SketchDoc`] and returns the solved point positions and diagnostics.
-    fn solve(&self, sketch: &SketchDoc) -> SketchSolveReport;
+    /// Solves the given 2D [`SketchDoc`] with resolved parameter bindings.
+    fn solve(&self, sketch: &SketchDoc, params: &HashMap<String, f64>) -> SketchSolveReport;
+
+    /// Solves the given 2D [`SketchDoc`] with an empty parameter map.
+    fn solve_default(&self, sketch: &SketchDoc) -> SketchSolveReport {
+        self.solve(sketch, &HashMap::new())
+    }
 }

@@ -253,7 +253,9 @@ name = "cad-sketch"
 version = "0.1.0"
 dependencies = [
  "cad-types",
+ "schemars",
  "serde",
+ "serde_json",
  "slvs",
 ]
 

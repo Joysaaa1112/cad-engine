@@ -5,5 +5,9 @@ edition.workspace = true
 
 [dependencies]
 cad-types = { path = "../cad-types" }
+schemars.workspace = true
 serde.workspace = true
 slvs = "0.6"
+
+[dev-dependencies]
+serde_json.workspace = true
