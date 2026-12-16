@@ -1,0 +1,14 @@
+[package]
+name = "cad-feature"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cad-kernel-occt = { path = "../cad-kernel-occt" }
+cad-sketch = { path = "../cad-sketch" }
+cad-tnp = { path = "../cad-tnp" }
+cad-types = { path = "../cad-types" }
+lru.workspace = true
+schemars.workspace = true
+serde.workspace = true
+serde_json.workspace = true
