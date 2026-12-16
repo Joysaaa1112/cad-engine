@@ -5,12 +5,16 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-cad-kernel-occt = { path = "../cad-kernel-occt" }
+cad-doc = { path = "../cad-doc" }
 cad-mcp = { path = "../cad-mcp" }
+cad-render = { path = "../cad-render" }
+cad-types = { path = "../cad-types" }
 clap = { version = "4.6", features = ["derive"] }
+serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [dev-dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 serde_json.workspace = true

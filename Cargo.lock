@@ -288,9 +288,12 @@ name = "cad-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "cad-kernel-occt",
+ "cad-doc",
  "cad-mcp",
+ "cad-render",
+ "cad-types",
  "clap",
+ "reqwest",
  "serde_json",
  "tokio",
  "tracing",
@@ -345,9 +348,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "cad-kernel-occt",
+ "base64",
+ "cad-doc",
+ "cad-feature",
+ "cad-render",
+ "cad-sketch",
  "cad-types",
- "dashmap",
  "reqwest",
  "rmcp",
  "schemars",
@@ -356,6 +362,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

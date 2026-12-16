@@ -1,34 +1,48 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use axum::Router;
+use axum::{routing::get, Json, Router};
+use cad_doc::DocRegistry;
+use cad_render::HeadlessRenderer;
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
+use serde_json::{json, Value};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::registry::SpikeDocRegistry;
 use crate::tools::CadMcpServer;
 
-/// Serves `CadMcpServer` over MCP Streamable HTTP at `/mcp` on `addr`.
+async fn health_handler() -> Json<Value> {
+    Json(json!({ "status": "ok" }))
+}
+
+/// Serves `CadMcpServer` over MCP Streamable HTTP at `/mcp` and `GET /health` on `addr`.
 ///
 /// Returns the bound local socket address and a oneshot sender that triggers
 /// graceful HTTP and session shutdown when signaled or dropped.
 pub async fn serve_http(
     addr: SocketAddr,
-    registry: SpikeDocRegistry,
+    registry: Arc<DocRegistry>,
+    renderer: Arc<HeadlessRenderer>,
 ) -> anyhow::Result<(SocketAddr, oneshot::Sender<()>)> {
     let ct = CancellationToken::new();
     let config = StreamableHttpServerConfig::default().with_cancellation_token(ct.clone());
     let service = StreamableHttpService::new(
-        move || Ok(CadMcpServer::new(registry.clone())),
+        move || {
+            Ok(CadMcpServer::new(
+                Arc::clone(&registry),
+                Arc::clone(&renderer),
+            ))
+        },
         Arc::new(LocalSessionManager::default()),
         config,
     );
 
-    let router = Router::new().route_service("/mcp", service);
+    let router = Router::new()
+        .route("/health", get(health_handler))
+        .route_service("/mcp", service);
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

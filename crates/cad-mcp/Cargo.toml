@@ -6,9 +6,13 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 axum = "0.8"
-cad-kernel-occt = { path = "../cad-kernel-occt" }
+base64 = "0.23"
+cad-doc = { path = "../cad-doc" }
+cad-feature = { path = "../cad-feature" }
+cad-render = { path = "../cad-render" }
+cad-sketch = { path = "../cad-sketch" }
 cad-types = { path = "../cad-types" }
-dashmap = "6"
+reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rmcp = { version = "3.15", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 schemars.workspace = true
 serde.workspace = true
@@ -16,6 +20,4 @@ serde_json.workspace = true
 tokio.workspace = true
 tokio-util = "0.7"
 tracing.workspace = true
-
-[dev-dependencies]
-reqwest = { version = "0.13", default-features = false, features = ["json"] }
+uuid.workspace = true
