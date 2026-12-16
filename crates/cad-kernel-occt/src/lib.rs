@@ -53,7 +53,13 @@ impl OcctShape {
                 target_face_indices: entry.target_face_indices,
             })
             .collect();
-        Ok((shape, HistoryReport { entries }))
+        Ok((
+            shape,
+            HistoryReport {
+                entries,
+                edge_entries: Vec::new(),
+            },
+        ))
     }
 
     /// Tessellates the B-Rep shape into an indexed triangle mesh with per-face triangle ranges
