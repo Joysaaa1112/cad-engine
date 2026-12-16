@@ -1163,3 +1163,159 @@ fn test_planar_face_rejects_non_face_by_ref_selectors() {
         "valid planar face ByRef should continue to succeed"
     );
 }
+
+#[test]
+fn test_fillet_and_chamfer_reject_imported_face_by_ref_selectors() {
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    let step_path = std::env::temp_dir().join(format!(
+        "cad_feature_imported_face_edge_reject_{}.step",
+        std::process::id()
+    ));
+    let _guard = TempFileGuard(step_path.clone());
+    let step_box = OcctShape::make_box(10.0, 10.0, 5.0).expect("make_box for STEP should succeed");
+    step_box
+        .export_step(&step_path)
+        .expect("export_step should succeed");
+
+    let params = ParamTable::default();
+    let mut cache = FeatureSnapshotCache::default();
+    let part_id = PartId("p-imported-edge-reject".to_string());
+    let mut base_tree = PartTree {
+        part_id: part_id.clone(),
+        name: "ImportedEdgeReject".to_string(),
+        features: vec![FeatureNode {
+            id: FeatureId("imp_box".to_string()),
+            name: "Imported Box".to_string(),
+            kind: FeatureKind::ImportStep {
+                path: step_path.to_string_lossy().into_owned(),
+                body_name: Some("imported_body".to_string()),
+            },
+            suppressed: false,
+        }],
+        rollback_cursor: None,
+    };
+
+    let base_eval = rebuild_part(&mut base_tree, &params, &SlvsSketchSolver, &mut cache)
+        .expect("ImportStep rebuild should succeed");
+    let topo_map = &base_eval.bodies["imported_body"].topo_map;
+
+    let (_, mut imported_face_no_hint, face_sig) = topo_map
+        .all_faces(&part_id)
+        .into_iter()
+        .find(|(idx, r, _)| {
+            (*idx as usize) < topo_map.edge_count()
+                && matches!(r.stable_id.role, TopoRole::Imported(_))
+        })
+        .expect("expected an Imported face whose index collides with a valid edge index");
+    imported_face_no_hint.fallback_hint = None;
+
+    let mut imported_face_with_hint = imported_face_no_hint.clone();
+    imported_face_with_hint.fallback_hint = Some(face_sig.clone());
+
+    let (_, mut edge_with_face_hint, _) = topo_map
+        .all_edges(&part_id)
+        .into_iter()
+        .next()
+        .expect("expected at least one edge on imported box");
+    edge_with_face_hint.fallback_hint = Some(face_sig);
+
+    let bad_refs = [
+        ("imported_face_no_hint", imported_face_no_hint),
+        ("imported_face_with_hint", imported_face_with_hint),
+        ("edge_with_face_hint", edge_with_face_hint),
+    ];
+
+    for (label, bad_ref) in bad_refs {
+        let mut fillet_tree = base_tree.clone();
+        fillet_tree.features.push(FeatureNode {
+            id: FeatureId("bad_fillet".to_string()),
+            name: "Bad Fillet".to_string(),
+            kind: FeatureKind::Fillet {
+                edges: vec![TopoSelector::ByRef(bad_ref.clone())],
+                radius: ExprOrVal::Value(1.0),
+                target_body: None,
+            },
+            suppressed: false,
+        });
+        let fillet_res = rebuild_part(&mut fillet_tree, &params, &SlvsSketchSolver, &mut cache);
+        assert!(
+            matches!(fillet_res, Err(DocError::InvalidInput(_))),
+            "{label}: expected Fillet to reject non-edge/imported-face ByRef with InvalidInput, got {fillet_res:?}"
+        );
+
+        let mut chamfer_tree = base_tree.clone();
+        chamfer_tree.features.push(FeatureNode {
+            id: FeatureId("bad_chamfer".to_string()),
+            name: "Bad Chamfer".to_string(),
+            kind: FeatureKind::Chamfer {
+                edges: vec![TopoSelector::ByRef(bad_ref)],
+                distance1: ExprOrVal::Value(1.0),
+                distance2: None,
+                target_body: None,
+            },
+            suppressed: false,
+        });
+        let chamfer_res = rebuild_part(&mut chamfer_tree, &params, &SlvsSketchSolver, &mut cache);
+        assert!(
+            matches!(chamfer_res, Err(DocError::InvalidInput(_))),
+            "{label}: expected Chamfer to reject non-edge/imported-face ByRef with InvalidInput, got {chamfer_res:?}"
+        );
+    }
+
+    // Sanity check: a valid edge ByRef on the imported box still succeeds for Fillet and Chamfer.
+    let (_, valid_edge_ref, _) = topo_map
+        .all_edges(&part_id)
+        .into_iter()
+        .next()
+        .expect("expected valid edge on imported box");
+    let mut valid_fillet_tree = base_tree.clone();
+    valid_fillet_tree.features.push(FeatureNode {
+        id: FeatureId("ok_fillet".to_string()),
+        name: "Valid Fillet".to_string(),
+        kind: FeatureKind::Fillet {
+            edges: vec![TopoSelector::ByRef(valid_edge_ref.clone())],
+            radius: ExprOrVal::Value(1.0),
+            target_body: None,
+        },
+        suppressed: false,
+    });
+    assert!(
+        rebuild_part(
+            &mut valid_fillet_tree,
+            &params,
+            &SlvsSketchSolver,
+            &mut cache
+        )
+        .is_ok(),
+        "valid edge ByRef should succeed for Fillet"
+    );
+
+    let mut valid_chamfer_tree = base_tree;
+    valid_chamfer_tree.features.push(FeatureNode {
+        id: FeatureId("ok_chamfer".to_string()),
+        name: "Valid Chamfer".to_string(),
+        kind: FeatureKind::Chamfer {
+            edges: vec![TopoSelector::ByRef(valid_edge_ref)],
+            distance1: ExprOrVal::Value(1.0),
+            distance2: None,
+            target_body: None,
+        },
+        suppressed: false,
+    });
+    assert!(
+        rebuild_part(
+            &mut valid_chamfer_tree,
+            &params,
+            &SlvsSketchSolver,
+            &mut cache
+        )
+        .is_ok(),
+        "valid edge ByRef should succeed for Chamfer"
+    );
+}

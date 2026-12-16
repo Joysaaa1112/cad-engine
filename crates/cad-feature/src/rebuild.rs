@@ -822,6 +822,16 @@ fn resolve_edges_preview(
             .map_err(DocError::BrokenReference)?;
 
         for (idx, pinned_ref) in resolved {
+            if let TopoSelector::ByRef(r) = sel {
+                let matches_edge_name = topo_map.edge_name(idx).is_some_and(|name| {
+                    *name == r.stable_id || name.stable_hash() == r.stable_id.stable_hash()
+                });
+                if !matches_edge_name {
+                    return Err(DocError::InvalidInput(format!(
+                        "edge ByRef selector on feature '{feature_id}' resolved to non-edge entity {idx}"
+                    )));
+                }
+            }
             if topo_map
                 .edge_signature(idx)
                 .is_none_or(|sig| sig.kind != TopoKind::Edge)
@@ -1324,5 +1334,99 @@ mod tests {
             matches!(res, Err(DocError::InvalidInput(_))),
             "expected Imported edge resolved via resolve_ref fallback to fail with InvalidInput, got {res:?}"
         );
+    }
+
+    #[test]
+    fn edges_reject_imported_face_via_resolve_ref_fallback() {
+        let part_id = PartId("p-imported-edge-fallback".to_string());
+        let feature_id = FeatureId("fillet_imported".to_string());
+
+        let face_sig = GeomSignature {
+            kind: TopoKind::Face,
+            surface_kind: Some(SurfaceKind::Plane),
+            curve_kind: None,
+            dihedral: None,
+            normal_or_axis: Some([0.0, 0.0, 1.0]),
+            centroid: [0.0, 0.0, 10.0],
+            measure: 100.0,
+            radius: None,
+            bbox_min: [0.0, 0.0, 10.0],
+            bbox_max: [10.0, 10.0, 10.0],
+        };
+        let edge_sig = GeomSignature {
+            kind: TopoKind::Edge,
+            surface_kind: None,
+            curve_kind: Some(CurveKind::Line),
+            dihedral: Some(cad_types::DihedralKind::Convex),
+            normal_or_axis: Some([1.0, 0.0, 0.0]),
+            centroid: [5.0, 0.0, 10.0],
+            measure: 10.0,
+            radius: None,
+            bbox_min: [0.0, 0.0, 10.0],
+            bbox_max: [10.0, 0.0, 10.0],
+        };
+
+        let face_name = TopoName {
+            origin_feature: FeatureId("import_1".to_string()),
+            role: TopoRole::Imported(111),
+            history_ops: Vec::new(),
+            disambiguator: 0,
+        };
+        let edge_name = TopoName {
+            origin_feature: FeatureId("import_1".to_string()),
+            role: TopoRole::Imported(222),
+            history_ops: Vec::new(),
+            disambiguator: 0,
+        };
+
+        let topo_json = serde_json::json!({
+            "faces": {
+                "0": {
+                    "name": face_name,
+                    "signature": face_sig,
+                }
+            },
+            "edges": {
+                "0": {
+                    "name": edge_name,
+                    "signature": edge_sig,
+                    "adjacent_faces": [],
+                }
+            }
+        });
+        let topo_map: TopoMap =
+            serde_json::from_value(topo_json).expect("TopoMap JSON fixture should deserialize");
+
+        let imported_face_ref_without_hint = TopoRef {
+            part_id: part_id.clone(),
+            stable_id: face_name,
+            fallback_hint: None,
+            selector_origin: None,
+        };
+        let res = resolve_edges_preview(
+            &part_id,
+            &[TopoSelector::ByRef(imported_face_ref_without_hint)],
+            &topo_map,
+            &feature_id,
+        );
+        assert!(
+            matches!(res, Err(DocError::InvalidInput(_))),
+            "expected Imported face resolved via resolve_ref face-first default to fail with InvalidInput, got {res:?}"
+        );
+
+        let imported_edge_ref_without_hint = TopoRef {
+            part_id: part_id.clone(),
+            stable_id: edge_name,
+            fallback_hint: None,
+            selector_origin: None,
+        };
+        let valid = resolve_edges_preview(
+            &part_id,
+            &[TopoSelector::ByRef(imported_edge_ref_without_hint)],
+            &topo_map,
+            &feature_id,
+        )
+        .expect("valid hintless Imported edge TopoRef should still resolve via edge fallback");
+        assert_eq!(valid.0, vec![0]);
     }
 }
