@@ -1,0 +1,11 @@
+[package]
+name = "cad-kernel-occt"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+cad-types = { path = "../cad-types" }
+cxx = "1.0"
+
+[build-dependencies]
+cxx-build = "1.0"
