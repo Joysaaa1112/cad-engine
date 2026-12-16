@@ -1295,3 +1295,522 @@ async fn test_tree_mutations_selection_rollback_and_schema() {
         Err(DocError::IoError(_))
     ));
 }
+
+#[tokio::test]
+async fn test_upsert_sketch_create_incremental_replace_and_errors() {
+    let registry = DocRegistry::new();
+    let doc_id = DocId("doc-upsert-sketch".to_string());
+    registry
+        .create_doc(Some(doc_id.clone()), Some("UpsertSketchDoc".to_string()))
+        .await
+        .unwrap();
+
+    let mut params = BTreeMap::new();
+    params.insert("w".to_string(), mm_param("40"));
+    params.insert("h".to_string(), mm_param("20"));
+    params.insert("r".to_string(), mm_param("8"));
+    registry
+        .execute(&doc_id, DocCommand::SetParams { params })
+        .await
+        .unwrap();
+
+    // 1. Create with macros (feature_id = Some("sk1"), default name & StandardXY support)
+    let create_out = registry
+        .execute(
+            &doc_id,
+            DocCommand::UpsertSketch {
+                feature_id: Some(FeatureId("sk1".to_string())),
+                name: None,
+                support: None,
+                entities: Vec::new(),
+                constraints: Vec::new(),
+                macros: vec![SketchMacro::RectangleCenter {
+                    cx: 0.0,
+                    cy: 0.0,
+                    width: DimValue::Param("w".to_string()),
+                    height: DimValue::Param("h".to_string()),
+                    construction: false,
+                }],
+                replace: false,
+            },
+        )
+        .await
+        .expect("UpsertSketch create with macros should succeed");
+    assert_eq!(
+        create_out.solved_sketches[&FeatureId("sk1".to_string())]
+            .profiles
+            .len(),
+        1
+    );
+    assert_eq!(
+        create_out.solved_sketches[&FeatureId("sk1".to_string())]
+            .report
+            .dof,
+        0
+    );
+
+    let snap1 = registry.snapshot(&doc_id).await.unwrap();
+    let sk1_node = &snap1.project.part.features[0];
+    assert_eq!(sk1_node.name, "Sketch");
+    let initial_entity_count = match &sk1_node.kind {
+        FeatureKind::Sketch { doc, .. } => doc.entities.len(),
+        other => panic!("expected Sketch feature, got {other:?}"),
+    };
+    assert!(initial_entity_count >= 9);
+
+    // 2. Create with auto-generated feature_id (None)
+    let auto_out = registry
+        .execute(
+            &doc_id,
+            DocCommand::UpsertSketch {
+                feature_id: None,
+                name: Some("Auto Sketch".to_string()),
+                support: None,
+                entities: vec![
+                    SketchEntity::Point {
+                        id: EntityId(1),
+                        x: 0.0,
+                        y: 0.0,
+                        construction: false,
+                    },
+                    SketchEntity::Circle {
+                        id: EntityId(2),
+                        center: EntityId(1),
+                        radius: 4.0,
+                        construction: false,
+                    },
+                ],
+                constraints: vec![
+                    SketchConstraint::FixPoint {
+                        id: ConstraintId(1),
+                        point: EntityId(1),
+                    },
+                    SketchConstraint::Radius {
+                        id: ConstraintId(2),
+                        circle: EntityId(2),
+                        value: DimValue::Literal(4.0),
+                    },
+                ],
+                macros: Vec::new(),
+                replace: false,
+            },
+        )
+        .await
+        .expect("UpsertSketch with feature_id=None should generate a fresh feature id");
+    let snap_auto = registry.snapshot(&doc_id).await.unwrap();
+    assert_eq!(snap_auto.project.part.features.len(), 2);
+    let auto_fid = snap_auto.project.part.features[1].id.clone();
+    assert!(auto_fid.0.starts_with("sketch_"));
+    assert_eq!(auto_out.solved_sketches[&auto_fid].profiles.len(), 1);
+    registry
+        .execute(&doc_id, DocCommand::DeleteFeature { id: auto_fid })
+        .await
+        .unwrap();
+
+    // 3. Incremental update without `replace` adds construction point and preserves rectangle
+    let inc_out = registry
+        .execute(
+            &doc_id,
+            DocCommand::UpsertSketch {
+                feature_id: Some(FeatureId("sk1".to_string())),
+                name: Some("Updated Rect".to_string()),
+                support: None,
+                entities: vec![SketchEntity::Point {
+                    id: EntityId(100),
+                    x: 5.0,
+                    y: 5.0,
+                    construction: true,
+                }],
+                constraints: vec![SketchConstraint::FixPoint {
+                    id: ConstraintId(100),
+                    point: EntityId(100),
+                }],
+                macros: Vec::new(),
+                replace: false,
+            },
+        )
+        .await
+        .expect("incremental UpsertSketch should succeed");
+    assert_eq!(
+        inc_out.solved_sketches[&FeatureId("sk1".to_string())]
+            .profiles
+            .len(),
+        1
+    );
+    let snap2 = registry.snapshot(&doc_id).await.unwrap();
+    assert_eq!(snap2.project.part.features[0].name, "Updated Rect");
+    match &snap2.project.part.features[0].kind {
+        FeatureKind::Sketch { support, doc } => {
+            assert_eq!(*support, SketchSupport::Plane(PlaneRef::StandardXY));
+            assert_eq!(doc.entities.len(), initial_entity_count + 1);
+        }
+        other => panic!("expected Sketch feature, got {other:?}"),
+    }
+
+    // 4. Incremental upsert-by-ID updates EntityId(100) in place without duplicating
+    registry
+        .execute(
+            &doc_id,
+            DocCommand::UpsertSketch {
+                feature_id: Some(FeatureId("sk1".to_string())),
+                name: None,
+                support: None,
+                entities: vec![SketchEntity::Point {
+                    id: EntityId(100),
+                    x: 7.5,
+                    y: 2.5,
+                    construction: true,
+                }],
+                constraints: Vec::new(),
+                macros: Vec::new(),
+                replace: false,
+            },
+        )
+        .await
+        .expect("incremental entity upsert-by-ID should succeed");
+    let snap3 = registry.snapshot(&doc_id).await.unwrap();
+    assert_eq!(snap3.project.part.features[0].name, "Updated Rect");
+    match &snap3.project.part.features[0].kind {
+        FeatureKind::Sketch { doc, .. } => {
+            assert_eq!(doc.entities.len(), initial_entity_count + 1);
+            let p100 = doc
+                .entities
+                .iter()
+                .find(|e| e.id() == EntityId(100))
+                .expect("EntityId(100) should exist");
+            assert_eq!(
+                *p100,
+                SketchEntity::Point {
+                    id: EntityId(100),
+                    x: 7.5,
+                    y: 2.5,
+                    construction: true,
+                }
+            );
+        }
+        other => panic!("expected Sketch feature, got {other:?}"),
+    }
+
+    // 5. Full `replace: true` wipes previous entities/constraints and replaces with a circle
+    let replace_out = registry
+        .execute(
+            &doc_id,
+            DocCommand::UpsertSketch {
+                feature_id: Some(FeatureId("sk1".to_string())),
+                name: None,
+                support: None,
+                entities: vec![
+                    SketchEntity::Point {
+                        id: EntityId(1),
+                        x: 0.0,
+                        y: 0.0,
+                        construction: false,
+                    },
+                    SketchEntity::Circle {
+                        id: EntityId(2),
+                        center: EntityId(1),
+                        radius: 8.0,
+                        construction: false,
+                    },
+                ],
+                constraints: vec![
+                    SketchConstraint::FixPoint {
+                        id: ConstraintId(1),
+                        point: EntityId(1),
+                    },
+                    SketchConstraint::Radius {
+                        id: ConstraintId(2),
+                        circle: EntityId(2),
+                        value: DimValue::Param("r".to_string()),
+                    },
+                ],
+                macros: Vec::new(),
+                replace: true,
+            },
+        )
+        .await
+        .expect("UpsertSketch with replace=true should succeed");
+    assert_eq!(
+        replace_out.solved_sketches[&FeatureId("sk1".to_string())]
+            .profiles
+            .len(),
+        1
+    );
+    let snap4 = registry.snapshot(&doc_id).await.unwrap();
+    match &snap4.project.part.features[0].kind {
+        FeatureKind::Sketch { doc, .. } => {
+            assert_eq!(doc.entities.len(), 2);
+            assert_eq!(doc.constraints.len(), 2);
+        }
+        other => panic!("expected Sketch feature, got {other:?}"),
+    }
+
+    // 6. Error on non-sketch target feature_id
+    registry
+        .execute(
+            &doc_id,
+            DocCommand::AddFeature {
+                node: base_boss_node("ex1", "sk1", "h"),
+                after: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let non_sketch_err = registry
+        .execute(
+            &doc_id,
+            DocCommand::UpsertSketch {
+                feature_id: Some(FeatureId("ex1".to_string())),
+                name: Some("Should Fail".to_string()),
+                support: None,
+                entities: Vec::new(),
+                constraints: Vec::new(),
+                macros: Vec::new(),
+                replace: true,
+            },
+        )
+        .await
+        .expect_err("UpsertSketch on non-Sketch feature_id must fail");
+    assert!(
+        matches!(non_sketch_err, DocError::InvalidInput(ref msg) if msg.contains("not a Sketch")),
+        "expected InvalidInput mentioning 'not a Sketch', got {non_sketch_err:?}"
+    );
+    let snap5 = registry.snapshot(&doc_id).await.unwrap();
+    assert_eq!(snap5.project.part.features[1].name, "Base Boss");
+
+    // 7. Error on empty/whitespace feature_id
+    let empty_id_err = registry
+        .execute(
+            &doc_id,
+            DocCommand::UpsertSketch {
+                feature_id: Some(FeatureId("   ".to_string())),
+                name: None,
+                support: None,
+                entities: Vec::new(),
+                constraints: Vec::new(),
+                macros: Vec::new(),
+                replace: false,
+            },
+        )
+        .await
+        .expect_err("UpsertSketch with empty feature_id must fail");
+    assert!(matches!(empty_id_err, DocError::InvalidInput(_)));
+}
+
+#[tokio::test]
+async fn test_upsert_sketch_atomic_rollback_and_multi_step_in_execute_tx() {
+    let registry = DocRegistry::new();
+    let doc_id = DocId("doc-upsert-tx".to_string());
+    setup_box_doc(&registry, &doc_id, "UpsertTx", "60", "40", "20").await;
+
+    // Positive multi-step execute_tx: create hole sketch, incrementally update it in the same tx,
+    // and cut-extrude it.
+    registry
+        .execute_tx(
+            &doc_id,
+            vec![
+                DocCommand::UpsertSketch {
+                    feature_id: Some(FeatureId("f3_hole_sketch".to_string())),
+                    name: Some("Hole Sketch".to_string()),
+                    support: Some(SketchSupport::Plane(PlaneRef::PlanarFace(
+                        TopoSelector::Semantic(SemanticSelector {
+                            kind: TopoKind::Face,
+                            normal: Some(AxisDirection::PosZ),
+                            surface_kind: Some(SurfaceKind::Plane),
+                            rank: Some(RankOrder::Max),
+                            ..Default::default()
+                        }),
+                    ))),
+                    entities: vec![
+                        SketchEntity::Point {
+                            id: EntityId(1),
+                            x: 0.0,
+                            y: 0.0,
+                            construction: false,
+                        },
+                        SketchEntity::Circle {
+                            id: EntityId(2),
+                            center: EntityId(1),
+                            radius: 5.0,
+                            construction: false,
+                        },
+                    ],
+                    constraints: vec![
+                        SketchConstraint::FixPoint {
+                            id: ConstraintId(1),
+                            point: EntityId(1),
+                        },
+                        SketchConstraint::Radius {
+                            id: ConstraintId(2),
+                            circle: EntityId(2),
+                            value: DimValue::Param("hole_r".to_string()),
+                        },
+                    ],
+                    macros: Vec::new(),
+                    replace: false,
+                },
+                DocCommand::UpsertSketch {
+                    feature_id: Some(FeatureId("f3_hole_sketch".to_string())),
+                    name: None,
+                    support: None,
+                    entities: vec![SketchEntity::Point {
+                        id: EntityId(100),
+                        x: 2.0,
+                        y: 2.0,
+                        construction: true,
+                    }],
+                    constraints: vec![SketchConstraint::FixPoint {
+                        id: ConstraintId(100),
+                        point: EntityId(100),
+                    }],
+                    macros: Vec::new(),
+                    replace: false,
+                },
+                DocCommand::AddFeature {
+                    node: hole_cut_node("f4_hole_cut", "f3_hole_sketch", "height"),
+                    after: None,
+                },
+            ],
+        )
+        .await
+        .expect("multi-step UpsertSketch + AddFeature tx should succeed");
+
+    let pre_fail_snap = registry.snapshot(&doc_id).await.unwrap();
+    assert_eq!(pre_fail_snap.project.part.features.len(), 4);
+    let cut_vol = match registry
+        .query(
+            &doc_id,
+            DocQuery::Measure(MeasureQuery::MassProperties { body: None }),
+        )
+        .await
+        .unwrap()
+    {
+        QueryResult::Mass(m) => m.volume_mm3,
+        other => panic!("expected Mass, got {other:?}"),
+    };
+    let expected_vol = (60.0 * 40.0 - std::f64::consts::PI * 36.0) * 20.0;
+    assert!(
+        (cut_vol - expected_vol).abs() < 1e-1,
+        "expected hole-cut volume {expected_vol}, got {cut_vol}"
+    );
+
+    // Atomic rollback Case A: step 0 mutates f1_base_sketch via UpsertSketch(replace=true),
+    // step 1 targets non-sketch f2_base_boss -> must fail at step_index 1 and roll back step 0.
+    let mut wide_params = BTreeMap::new();
+    wide_params.insert("width".to_string(), mm_param("120"));
+    let err_a = registry
+        .execute_tx(
+            &doc_id,
+            vec![
+                DocCommand::SetParams {
+                    params: wide_params,
+                },
+                DocCommand::UpsertSketch {
+                    feature_id: Some(FeatureId("f1_base_sketch".to_string())),
+                    name: Some("Replaced Sketch".to_string()),
+                    support: None,
+                    entities: vec![
+                        SketchEntity::Point {
+                            id: EntityId(1),
+                            x: 0.0,
+                            y: 0.0,
+                            construction: false,
+                        },
+                        SketchEntity::Circle {
+                            id: EntityId(2),
+                            center: EntityId(1),
+                            radius: 15.0,
+                            construction: false,
+                        },
+                    ],
+                    constraints: vec![
+                        SketchConstraint::FixPoint {
+                            id: ConstraintId(1),
+                            point: EntityId(1),
+                        },
+                        SketchConstraint::Radius {
+                            id: ConstraintId(2),
+                            circle: EntityId(2),
+                            value: DimValue::Literal(15.0),
+                        },
+                    ],
+                    macros: Vec::new(),
+                    replace: true,
+                },
+                DocCommand::UpsertSketch {
+                    feature_id: Some(FeatureId("f2_base_boss".to_string())),
+                    name: None,
+                    support: None,
+                    entities: Vec::new(),
+                    constraints: Vec::new(),
+                    macros: Vec::new(),
+                    replace: false,
+                },
+            ],
+        )
+        .await
+        .expect_err("mid-batch UpsertSketch on non-sketch must fail atomically");
+    assert!(
+        matches!(
+            err_a,
+            DocError::TransactionFailed {
+                step_index: 2,
+                ref cause,
+                ..
+            } if matches!(**cause, DocError::InvalidInput(_))
+        ),
+        "expected TransactionFailed at step 2 with InvalidInput cause, got {err_a:?}"
+    );
+    let post_fail_a = registry.snapshot(&doc_id).await.unwrap();
+    assert_eq!(post_fail_a.version, pre_fail_snap.version);
+    assert_eq!(post_fail_a.project, pre_fail_snap.project);
+
+    // Atomic rollback Case B: step 0 creates valid UpsertSketch, step 1 UpsertSketch fails during
+    // rebuild (missing parameter) -> must fail at step_index 1 and roll back step 0 completely.
+    let err_b = registry
+        .execute_tx(
+            &doc_id,
+            vec![
+                DocCommand::UpsertSketch {
+                    feature_id: Some(FeatureId("f5_temp_ok".to_string())),
+                    name: Some("Temp Ok".to_string()),
+                    support: None,
+                    entities: Vec::new(),
+                    constraints: Vec::new(),
+                    macros: vec![SketchMacro::RectangleCenter {
+                        cx: 0.0,
+                        cy: 0.0,
+                        width: DimValue::Literal(10.0),
+                        height: DimValue::Literal(10.0),
+                        construction: false,
+                    }],
+                    replace: false,
+                },
+                DocCommand::UpsertSketch {
+                    feature_id: Some(FeatureId("f6_bad_param".to_string())),
+                    name: Some("Missing Param Sketch".to_string()),
+                    support: None,
+                    entities: Vec::new(),
+                    constraints: Vec::new(),
+                    macros: vec![SketchMacro::RectangleCenter {
+                        cx: 0.0,
+                        cy: 0.0,
+                        width: DimValue::Param("nonexistent_param".to_string()),
+                        height: DimValue::Literal(10.0),
+                        construction: false,
+                    }],
+                    replace: false,
+                },
+            ],
+        )
+        .await
+        .expect_err("mid-batch UpsertSketch rebuild failure must roll back atomically");
+    assert!(
+        matches!(err_b, DocError::TransactionFailed { step_index: 1, .. }),
+        "expected TransactionFailed at step 1, got {err_b:?}"
+    );
+    let post_fail_b = registry.snapshot(&doc_id).await.unwrap();
+    assert_eq!(post_fail_b.version, pre_fail_snap.version);
+    assert_eq!(post_fail_b.project, pre_fail_snap.project);
+}

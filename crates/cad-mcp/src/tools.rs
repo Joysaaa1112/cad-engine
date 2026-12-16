@@ -5,12 +5,11 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use cad_doc::{
-    CommandOutcome, DocCommand, DocQuery, DocRegistry, DocSummary, ExportFormat, MeasureQuery,
-    QueryResult, TxOutcome,
+    CommandOutcome, DocCommand, DocQuery, DocRegistry, DocSummary, ExportFormat, FeatureKind,
+    FeatureNode, MeasureQuery, ParamDef, QueryResult, SketchConstraint, SketchEntity, SketchMacro,
+    SketchSupport, TxOutcome,
 };
-use cad_feature::{FeatureKind, FeatureNode, ParamDef, PlaneRef, SketchSupport};
 use cad_render::{HeadlessRenderer, PlacedLabel, RenderOutput};
-use cad_sketch::{SketchConstraint, SketchDoc, SketchEntity, SketchMacro};
 use cad_types::{
     DocError, DocId, FeatureId, OverlayLabel3D, RenderRequest, SectionPlane, TopoKind, TopoRef,
     ViewPreset,
@@ -777,72 +776,21 @@ impl CadMcpServer {
             .resolve_target_doc(params.doc_id)
             .await
             .map_err(mcp_err)?;
-        let explicit_fid = match params.feature_id {
+        let feature_id = match params.feature_id {
             Some(raw) => Some(FeatureId(
                 require_non_empty(raw, "feature_id").map_err(mcp_err)?,
             )),
             None => None,
         };
 
-        let snap = self.registry.snapshot(&target_doc).await.map_err(mcp_err)?;
-        let existing = explicit_fid
-            .as_ref()
-            .and_then(|fid| snap.project.part.features.iter().find(|f| &f.id == fid));
-
-        let cmd = match (explicit_fid, existing) {
-            (Some(fid), Some(node)) => {
-                let FeatureKind::Sketch {
-                    support: existing_support,
-                    doc: existing_doc,
-                } = &node.kind
-                else {
-                    return Err(mcp_err(DocError::InvalidInput(format!(
-                        "feature '{fid}' already exists and is not a Sketch"
-                    ))));
-                };
-                let support = params.support.unwrap_or_else(|| existing_support.clone());
-                let mut doc = if params.replace {
-                    SketchDoc::default()
-                } else {
-                    existing_doc.clone()
-                };
-                merge_sketch_inputs(
-                    &mut doc,
-                    params.entities,
-                    params.constraints,
-                    &params.macros,
-                );
-                DocCommand::EditFeature {
-                    id: fid,
-                    name: params.name,
-                    kind: FeatureKind::Sketch { support, doc },
-                }
-            }
-            (maybe_fid, None) => {
-                let fid = maybe_fid
-                    .unwrap_or_else(|| FeatureId(format!("sketch_{}", Uuid::new_v4().simple())));
-                let support = params
-                    .support
-                    .unwrap_or(SketchSupport::Plane(PlaneRef::StandardXY));
-                let mut doc = SketchDoc::default();
-                merge_sketch_inputs(
-                    &mut doc,
-                    params.entities,
-                    params.constraints,
-                    &params.macros,
-                );
-                let name = params.name.unwrap_or_else(|| "Sketch".to_string());
-                DocCommand::AddFeature {
-                    node: FeatureNode {
-                        id: fid,
-                        name,
-                        kind: FeatureKind::Sketch { support, doc },
-                        suppressed: false,
-                    },
-                    after: None,
-                }
-            }
-            (None, Some(_)) => unreachable!(),
+        let cmd = DocCommand::UpsertSketch {
+            feature_id,
+            name: params.name,
+            support: params.support,
+            entities: params.entities,
+            constraints: params.constraints,
+            macros: params.macros,
+            replace: params.replace,
         };
 
         let outcome = self
@@ -1149,31 +1097,6 @@ fn error_call_tool_result(err: DocError) -> Result<CallToolResult, ErrorData> {
     Ok(CallToolResult::error(vec![ContentBlock::json(payload)?]))
 }
 
-fn merge_sketch_inputs(
-    doc: &mut SketchDoc,
-    entities: Vec<SketchEntity>,
-    constraints: Vec<SketchConstraint>,
-    macros: &[SketchMacro],
-) {
-    for ent in entities {
-        if let Some(slot) = doc.entities.iter_mut().find(|e| e.id() == ent.id()) {
-            *slot = ent;
-        } else {
-            doc.entities.push(ent);
-        }
-    }
-    for con in constraints {
-        if let Some(slot) = doc.constraints.iter_mut().find(|c| c.id() == con.id()) {
-            *slot = con;
-        } else {
-            doc.constraints.push(con);
-        }
-    }
-    for m in macros {
-        doc.expand_macro(m);
-    }
-}
-
 fn require_non_empty(value: String, field: &str) -> Result<String, DocError> {
     if value.trim().is_empty() {
         return Err(DocError::InvalidInput(format!("{field} must not be empty")));
@@ -1183,7 +1106,7 @@ fn require_non_empty(value: String, field: &str) -> Result<String, DocError> {
 
 #[cfg(test)]
 mod tests {
-    use cad_sketch::{ConstraintId, DimValue, EntityId};
+    use cad_doc::{ConstraintId, DimValue, EntityId, ExprOrVal, ExtrudeOp};
     use rmcp::ServerHandler;
 
     use super::*;
@@ -1328,6 +1251,114 @@ mod tests {
                 .len(),
             1
         );
+
+        // sketch_upsert with replace=true replaces entities cleanly, and tx_apply accepts UpsertSketch
+        let sk_replace = server
+            .sketch_upsert(Parameters(SketchUpsertParams {
+                doc_id: None,
+                feature_id: Some("sk1".to_string()),
+                name: None,
+                support: None,
+                entities: vec![
+                    SketchEntity::Point {
+                        id: EntityId(1),
+                        x: 0.0,
+                        y: 0.0,
+                        construction: false,
+                    },
+                    SketchEntity::Circle {
+                        id: EntityId(2),
+                        center: EntityId(1),
+                        radius: 6.0,
+                        construction: false,
+                    },
+                ],
+                constraints: vec![
+                    SketchConstraint::FixPoint {
+                        id: ConstraintId(1),
+                        point: EntityId(1),
+                    },
+                    SketchConstraint::Radius {
+                        id: ConstraintId(2),
+                        circle: EntityId(2),
+                        value: DimValue::Literal(6.0),
+                    },
+                ],
+                macros: Vec::new(),
+                replace: true,
+            }))
+            .await
+            .map(|j| j.0)
+            .map_err(|j| j.0)
+            .unwrap();
+        assert_eq!(
+            sk_replace.solved_sketches[&FeatureId("sk1".to_string())]
+                .profiles
+                .len(),
+            1
+        );
+
+        // tx_apply with UpsertSketch + Extrude works atomically and rejects UpsertSketch on non-Sketch
+        let tx_ok = server
+            .tx_apply(Parameters(TxApplyParams {
+                doc_id: None,
+                commands: vec![
+                    DocCommand::UpsertSketch {
+                        feature_id: Some(FeatureId("sk_tx".to_string())),
+                        name: Some("Tx Sketch".to_string()),
+                        support: None,
+                        entities: Vec::new(),
+                        constraints: Vec::new(),
+                        macros: vec![SketchMacro::RectangleCenter {
+                            cx: 0.0,
+                            cy: 0.0,
+                            width: DimValue::Literal(12.0),
+                            height: DimValue::Literal(12.0),
+                            construction: false,
+                        }],
+                        replace: false,
+                    },
+                    DocCommand::AddFeature {
+                        node: FeatureNode {
+                            id: FeatureId("ex_tx".to_string()),
+                            name: "Tx Boss".to_string(),
+                            kind: FeatureKind::Extrude {
+                                sketch_id: FeatureId("sk_tx".to_string()),
+                                profile_id: None,
+                                depth: ExprOrVal::Value(5.0),
+                                operation: ExtrudeOp::NewBody,
+                                symmetric: false,
+                                flip_direction: false,
+                                target_body: Some("tx_body".to_string()),
+                            },
+                            suppressed: false,
+                        },
+                        after: None,
+                    },
+                ],
+            }))
+            .await
+            .map(|j| j.0)
+            .map_err(|j| j.0)
+            .unwrap();
+        assert_eq!(tx_ok.steps_applied, 2);
+
+        let non_sketch_err = server
+            .sketch_upsert(Parameters(SketchUpsertParams {
+                doc_id: None,
+                feature_id: Some("ex_tx".to_string()),
+                name: None,
+                support: None,
+                entities: Vec::new(),
+                constraints: Vec::new(),
+                macros: Vec::new(),
+                replace: false,
+            }))
+            .await
+            .map(|j| j.0)
+            .map_err(|j| j.0)
+            .unwrap_err();
+        assert_eq!(non_sketch_err.code, "InvalidInput");
 
         // doc_close clears session binding
         let closed = server

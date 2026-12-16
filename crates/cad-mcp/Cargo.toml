@@ -8,9 +8,7 @@ anyhow.workspace = true
 axum = "0.8"
 base64 = "0.23"
 cad-doc = { path = "../cad-doc" }
-cad-feature = { path = "../cad-feature" }
 cad-render = { path = "../cad-render" }
-cad-sketch = { path = "../cad-sketch" }
 cad-types = { path = "../cad-types" }
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rmcp = { version = "3.15", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }

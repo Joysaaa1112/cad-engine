@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, HashMap};
 
 use cad_feature::{
     EvaluatedPart, FeatureEvalStatus, FeatureKind, FeatureNode, ParamDef, ParamTable,
-    RebuildReport, SolvedSketchOutput,
+    RebuildReport, SketchSupport, SolvedSketchOutput,
 };
+use cad_sketch::{SketchConstraint, SketchEntity, SketchMacro};
 use cad_types::{
     DistanceResult, DocId, FeatureId, GeomSignature, MassProperties, TessellatedMesh, TopoKind,
     TopoRef,
@@ -26,6 +27,23 @@ pub enum DocCommand {
         node: FeatureNode,
         #[serde(default)]
         after: Option<FeatureId>,
+    },
+    /// Creates a new `Sketch` feature or updates an existing `Sketch` feature atomically.
+    UpsertSketch {
+        #[serde(default)]
+        feature_id: Option<FeatureId>,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        support: Option<SketchSupport>,
+        #[serde(default)]
+        entities: Vec<SketchEntity>,
+        #[serde(default)]
+        constraints: Vec<SketchConstraint>,
+        #[serde(default)]
+        macros: Vec<SketchMacro>,
+        #[serde(default)]
+        replace: bool,
     },
     /// Updates an existing feature's optional display name and specification.
     EditFeature {

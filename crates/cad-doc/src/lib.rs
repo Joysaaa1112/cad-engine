@@ -7,6 +7,15 @@ pub mod project;
 pub mod registry;
 
 pub use actor::DocActor;
+pub use cad_feature::{
+    DatumPlaneSpec, EvaluatedBody, EvaluatedPart, ExprOrVal, ExtrudeOp, FeatureEvalStatus,
+    FeatureKind, FeatureNode, ParamDef, ParamTable, ParamUnit, PartTree, PlaneRef, RebuildReport,
+    SketchSupport, SolvedSketchOutput,
+};
+pub use cad_sketch::{
+    ConstraintId, DimValue, EntityId, ExtractedProfile, SketchConstraint, SketchDoc, SketchEntity,
+    SketchMacro, SketchSolveReport, SketchSolveStatus,
+};
 pub use commands::{
     CommandOutcome, DocCommand, DocQuery, DocSummary, EvaluatedDocSnapshot, MeasureQuery,
     QueryResult, TopoInspectItem, TreeSummaryFeature, TxOutcome,

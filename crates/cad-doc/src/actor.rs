@@ -2,10 +2,10 @@ use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 
 use cad_feature::{
-    rebuild_part, EvaluatedBody, EvaluatedPart, FeatureEvalStatus, FeatureSnapshotCache,
-    RebuildReport,
+    rebuild_part, EvaluatedBody, EvaluatedPart, FeatureEvalStatus, FeatureKind, FeatureNode,
+    FeatureSnapshotCache, PlaneRef, RebuildReport, SketchSupport,
 };
-use cad_sketch::SlvsSketchSolver;
+use cad_sketch::{SketchConstraint, SketchDoc, SketchEntity, SketchMacro, SlvsSketchSolver};
 use cad_tnp::resolve_ref;
 use cad_types::{DocError, DocId, FeatureId, TopoKind, TopoRef, TopoRole};
 use tokio::sync::Mutex;
@@ -463,6 +463,26 @@ fn apply_model_command(project: &mut ProjectFile, cmd: DocCommand) -> Result<(),
             }
             Ok(())
         }
+        DocCommand::UpsertSketch {
+            feature_id,
+            name,
+            support,
+            entities,
+            constraints,
+            macros,
+            replace,
+        } => upsert_sketch_feature(
+            project,
+            UpsertSketchInput {
+                feature_id,
+                name,
+                support,
+                entities,
+                constraints,
+                macros,
+                replace,
+            },
+        ),
         DocCommand::EditFeature { id, name, kind } => {
             let node = project
                 .part
@@ -530,6 +550,109 @@ fn apply_model_command(project: &mut ProjectFile, cmd: DocCommand) -> Result<(),
             Ok(())
         }
         DocCommand::SetSelection { .. } | DocCommand::Undo | DocCommand::Redo => Ok(()),
+    }
+}
+
+struct UpsertSketchInput {
+    feature_id: Option<FeatureId>,
+    name: Option<String>,
+    support: Option<SketchSupport>,
+    entities: Vec<SketchEntity>,
+    constraints: Vec<SketchConstraint>,
+    macros: Vec<SketchMacro>,
+    replace: bool,
+}
+
+fn upsert_sketch_feature(
+    project: &mut ProjectFile,
+    input: UpsertSketchInput,
+) -> Result<(), DocError> {
+    if let Some(ref fid) = input.feature_id {
+        if fid.0.trim().is_empty() {
+            return Err(DocError::InvalidInput(
+                "feature id cannot be empty".to_string(),
+            ));
+        }
+    }
+
+    let existing_pos = input
+        .feature_id
+        .as_ref()
+        .and_then(|fid| project.part.features.iter().position(|f| &f.id == fid));
+
+    match existing_pos {
+        Some(pos) => {
+            let node = &mut project.part.features[pos];
+            let FeatureKind::Sketch {
+                support: existing_support,
+                doc: existing_doc,
+            } = &mut node.kind
+            else {
+                return Err(DocError::InvalidInput(format!(
+                    "feature '{}' already exists and is not a Sketch",
+                    node.id
+                )));
+            };
+            if let Some(new_name) = input.name {
+                node.name = new_name;
+            }
+            if let Some(new_support) = input.support {
+                *existing_support = new_support;
+            }
+            if input.replace {
+                *existing_doc = SketchDoc::default();
+            }
+            merge_sketch_inputs(
+                existing_doc,
+                input.entities,
+                input.constraints,
+                &input.macros,
+            );
+        }
+        None => {
+            let fid = input.feature_id.unwrap_or_else(|| {
+                FeatureId(format!("sketch_{}", FeatureId::new_v4().0.replace('-', "")))
+            });
+            let support = input
+                .support
+                .unwrap_or(SketchSupport::Plane(PlaneRef::StandardXY));
+            let name = input.name.unwrap_or_else(|| "Sketch".to_string());
+            let mut doc = SketchDoc::default();
+            merge_sketch_inputs(&mut doc, input.entities, input.constraints, &input.macros);
+            project.part.features.push(FeatureNode {
+                id: fid,
+                name,
+                kind: FeatureKind::Sketch { support, doc },
+                suppressed: false,
+            });
+        }
+    }
+
+    Ok(())
+}
+
+fn merge_sketch_inputs(
+    doc: &mut SketchDoc,
+    entities: Vec<SketchEntity>,
+    constraints: Vec<SketchConstraint>,
+    macros: &[SketchMacro],
+) {
+    for ent in entities {
+        if let Some(slot) = doc.entities.iter_mut().find(|e| e.id() == ent.id()) {
+            *slot = ent;
+        } else {
+            doc.entities.push(ent);
+        }
+    }
+    for con in constraints {
+        if let Some(slot) = doc.constraints.iter_mut().find(|c| c.id() == con.id()) {
+            *slot = con;
+        } else {
+            doc.constraints.push(con);
+        }
+    }
+    for m in macros {
+        doc.expand_macro(m);
     }
 }
 
