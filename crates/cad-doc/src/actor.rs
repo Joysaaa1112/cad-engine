@@ -7,13 +7,14 @@ use cad_feature::{
 };
 use cad_sketch::{SketchConstraint, SketchDoc, SketchEntity, SketchMacro, SlvsSketchSolver};
 use cad_tnp::resolve_ref;
-use cad_types::{DocError, DocId, FeatureId, TopoKind, TopoRef, TopoRole};
-use tokio::sync::Mutex;
+use cad_types::{DocError, DocId, FeatureId, PartId, TopoKind, TopoRef, TopoRole};
+use tokio::sync::{broadcast, Mutex};
 
 use crate::commands::{
     feature_kind_name, CommandOutcome, DocCommand, DocQuery, DocSummary, EvaluatedDocSnapshot,
     MeasureQuery, QueryResult, TopoInspectItem, TreeSummaryFeature, TxOutcome,
 };
+use crate::events::{diff_evaluated_bodies, DocEvent};
 use crate::project::ProjectFile;
 
 #[derive(Debug)]
@@ -33,6 +34,7 @@ pub struct DocActor {
     doc_id: DocId,
     write_lock: Mutex<DocActorState>,
     snapshot: RwLock<Arc<EvaluatedDocSnapshot>>,
+    events: broadcast::Sender<DocEvent>,
 }
 
 impl DocActor {
@@ -42,6 +44,17 @@ impl DocActor {
         project: ProjectFile,
         evaluated: EvaluatedPart,
         cache: FeatureSnapshotCache,
+    ) -> Self {
+        let (events, _) = broadcast::channel(16);
+        Self::with_events(doc_id, project, evaluated, cache, events)
+    }
+
+    pub(crate) fn with_events(
+        doc_id: DocId,
+        project: ProjectFile,
+        evaluated: EvaluatedPart,
+        cache: FeatureSnapshotCache,
+        events: broadcast::Sender<DocEvent>,
     ) -> Self {
         let initial_version = 1;
         let initial_snapshot = Arc::new(EvaluatedDocSnapshot {
@@ -64,6 +77,7 @@ impl DocActor {
             doc_id,
             write_lock: Mutex::new(state),
             snapshot: RwLock::new(initial_snapshot),
+            events,
         }
     }
 
@@ -201,6 +215,14 @@ impl DocActor {
                 Ok(QueryResult::Distance(dist))
             }
             DocQuery::GetSelection => Ok(QueryResult::Selection(snap.active_selection.clone())),
+            DocQuery::PickTopo { body, kind, index } => {
+                let (body_name, eval_body) = resolve_body(&snap, body.as_deref())?;
+                let item = lookup_topo_item(&snap.project.part.part_id, eval_body, kind, index);
+                Ok(QueryResult::Pick {
+                    body: body_name.to_string(),
+                    item,
+                })
+            }
             DocQuery::GetMesh { body } => {
                 let (body_name, eval_body) = resolve_body(&snap, body.as_deref())?;
                 Ok(QueryResult::Mesh {
@@ -232,28 +254,15 @@ impl DocActor {
             });
         }
 
-        let has_history_cmd = cmds
+        let has_history_cmd = cmds.iter().any(is_history_cmd);
+        let has_model_cmd = cmds
             .iter()
-            .any(|c| matches!(c, DocCommand::Undo | DocCommand::Redo));
-        let has_model_cmd = cmds.iter().any(|c| {
-            !matches!(
-                c,
-                DocCommand::Undo | DocCommand::Redo | DocCommand::SetSelection { .. }
-            )
-        });
+            .any(|c| !is_history_cmd(c) && !is_selection_cmd(c));
         if has_history_cmd && has_model_cmd {
-            let first_hist = cmds
-                .iter()
-                .position(|c| matches!(c, DocCommand::Undo | DocCommand::Redo))
-                .unwrap_or(0);
+            let first_hist = cmds.iter().position(is_history_cmd).unwrap_or(0);
             let first_model = cmds
                 .iter()
-                .position(|c| {
-                    !matches!(
-                        c,
-                        DocCommand::Undo | DocCommand::Redo | DocCommand::SetSelection { .. }
-                    )
-                })
+                .position(|c| !is_history_cmd(c) && !is_selection_cmd(c))
                 .unwrap_or(0);
             let mix_idx = first_hist.max(first_model);
             return Err(format_step_error(
@@ -284,6 +293,28 @@ impl DocActor {
             let needs_rebuild = match cmd {
                 DocCommand::SetSelection { selection } => {
                     draft_selection = selection;
+                    selection_mutated = true;
+                    false
+                }
+                DocCommand::PickAndSelect {
+                    body,
+                    kind,
+                    index,
+                    append,
+                } => {
+                    let current_eval = latest_evaluated.as_ref().unwrap_or(&state.evaluated);
+                    if let Err(err) = apply_pick_and_select(
+                        &draft_project.part.part_id,
+                        current_eval,
+                        body.as_deref(),
+                        kind,
+                        index,
+                        append,
+                        &mut draft_selection,
+                    ) {
+                        state.cache = cache;
+                        return Err(format_step_error(step_index, err, wrap_tx_error));
+                    }
                     selection_mutated = true;
                     false
                 }
@@ -348,16 +379,48 @@ impl DocActor {
             draft_redo_stack.clear();
         }
 
-        if project_mutated_by_model_cmd || history_mutated || selection_mutated {
+        let model_or_history_mutated = project_mutated_by_model_cmd || history_mutated;
+        if model_or_history_mutated || selection_mutated {
             state.version += 1;
         }
+
+        let mut pending_events = Vec::new();
+        let selection_changed = draft_selection != state.active_selection;
+
         state.project = draft_project;
         if let Some(evaluated) = latest_evaluated {
+            if model_or_history_mutated {
+                let (dirty_bodies, removed_bodies) =
+                    diff_evaluated_bodies(&state.evaluated, &evaluated);
+                pending_events.push(DocEvent::DocUpdated {
+                    doc_id: self.doc_id.clone(),
+                    version: state.version,
+                    dirty_bodies,
+                    removed_bodies,
+                });
+            }
             state.evaluated = evaluated;
+        } else if model_or_history_mutated {
+            pending_events.push(DocEvent::DocUpdated {
+                doc_id: self.doc_id.clone(),
+                version: state.version,
+                dirty_bodies: Vec::new(),
+                removed_bodies: Vec::new(),
+            });
         }
+
         state.active_selection = draft_selection;
         state.undo_stack = draft_undo_stack;
         state.redo_stack = draft_redo_stack;
+
+        if (!model_or_history_mutated && selection_mutated)
+            || (model_or_history_mutated && selection_changed)
+        {
+            pending_events.push(DocEvent::SelectionChanged {
+                doc_id: self.doc_id.clone(),
+                selection: state.active_selection.clone(),
+            });
+        }
 
         let new_snapshot = Arc::new(EvaluatedDocSnapshot {
             version: state.version,
@@ -372,6 +435,10 @@ impl DocActor {
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             *guard = new_snapshot;
+        }
+
+        for event in pending_events {
+            let _ = self.events.send(event);
         }
 
         let last_outcome = outcome_from_parts(
@@ -549,7 +616,10 @@ fn apply_model_command(project: &mut ProjectFile, cmd: DocCommand) -> Result<(),
             project.part.rollback_cursor = cursor;
             Ok(())
         }
-        DocCommand::SetSelection { .. } | DocCommand::Undo | DocCommand::Redo => Ok(()),
+        DocCommand::SetSelection { .. }
+        | DocCommand::PickAndSelect { .. }
+        | DocCommand::Undo
+        | DocCommand::Redo => Ok(()),
     }
 }
 
@@ -686,24 +756,106 @@ fn merge_rebuild_report(acc: &mut RebuildReport, step: &RebuildReport) {
     acc.pinned_selectors += step.pinned_selectors;
 }
 
+fn apply_pick_and_select(
+    part_id: &PartId,
+    evaluated: &EvaluatedPart,
+    body: Option<&str>,
+    kind: TopoKind,
+    index: u32,
+    append: bool,
+    draft_selection: &mut Vec<TopoRef>,
+) -> Result<(), DocError> {
+    if kind == TopoKind::Vertex {
+        return Err(DocError::InvalidInput(
+            "vertex picking is not supported for selection".to_string(),
+        ));
+    }
+    let (body_name, eval_body) = resolve_body_in_evaluated(evaluated, body)?;
+    let item = lookup_topo_item(part_id, eval_body, kind, index).ok_or_else(|| {
+        DocError::InvalidInput(format!(
+            "{kind:?} index {index} not found on body '{body_name}'"
+        ))
+    })?;
+    if append {
+        let already_present = draft_selection.iter().any(|existing| {
+            existing.part_id == item.topo_ref.part_id
+                && (existing.stable_id == item.topo_ref.stable_id
+                    || existing.stable_id.stable_hash() == item.topo_ref.stable_id.stable_hash())
+        });
+        if !already_present {
+            draft_selection.push(item.topo_ref);
+        }
+    } else {
+        *draft_selection = vec![item.topo_ref];
+    }
+    Ok(())
+}
+
+fn is_selection_cmd(cmd: &DocCommand) -> bool {
+    matches!(
+        cmd,
+        DocCommand::SetSelection { .. } | DocCommand::PickAndSelect { .. }
+    )
+}
+
+fn is_history_cmd(cmd: &DocCommand) -> bool {
+    matches!(cmd, DocCommand::Undo | DocCommand::Redo)
+}
+
 fn resolve_body<'a>(
     snap: &'a EvaluatedDocSnapshot,
     body: Option<&str>,
 ) -> Result<(&'a str, &'a EvaluatedBody), DocError> {
+    resolve_body_in_evaluated(&snap.evaluated, body)
+}
+
+fn resolve_body_in_evaluated<'a>(
+    evaluated: &'a EvaluatedPart,
+    body: Option<&str>,
+) -> Result<(&'a str, &'a EvaluatedBody), DocError> {
     let target_name = match body {
         Some(name) => name,
-        None => snap
-            .evaluated
+        None => evaluated
             .primary_body
             .as_deref()
             .ok_or_else(|| DocError::InvalidInput("document has no active body".to_string()))?,
     };
-    let eval_body = snap
-        .evaluated
+    let eval_body = evaluated
         .bodies
         .get(target_name)
         .ok_or_else(|| DocError::InvalidInput(format!("body '{target_name}' not found")))?;
     Ok((eval_body.name.as_str(), eval_body))
+}
+
+fn lookup_topo_item(
+    part_id: &PartId,
+    eval_body: &EvaluatedBody,
+    kind: TopoKind,
+    index: u32,
+) -> Option<TopoInspectItem> {
+    let (name, sig) = match kind {
+        TopoKind::Face => (
+            eval_body.topo_map.face_name(index)?,
+            eval_body.topo_map.face_signature(index)?,
+        ),
+        TopoKind::Edge => (
+            eval_body.topo_map.edge_name(index)?,
+            eval_body.topo_map.edge_signature(index)?,
+        ),
+        TopoKind::Vertex => return None,
+    };
+    let topo_ref = TopoRef {
+        part_id: part_id.clone(),
+        stable_id: name.clone(),
+        fallback_hint: Some(sig.clone()),
+        selector_origin: None,
+    };
+    Some(TopoInspectItem {
+        index,
+        short_label: name.short_label(),
+        topo_ref,
+        signature: sig.clone(),
+    })
 }
 
 fn filter_topo_items(

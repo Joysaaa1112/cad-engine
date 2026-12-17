@@ -7,26 +7,46 @@ use cad_sketch::SlvsSketchSolver;
 use cad_types::{DocError, DocId};
 use dashmap::mapref::entry::Entry;
 use dashmap::DashMap;
+use tokio::sync::broadcast;
 
 use crate::actor::DocActor;
 use crate::commands::{
     CommandOutcome, DocCommand, DocQuery, DocSummary, EvaluatedDocSnapshot, QueryResult, TxOutcome,
 };
+use crate::events::DocEvent;
 use crate::export::{
     ensure_parent_dir, export_glb, export_stl_ascii, export_stl_binary, ExportFormat,
 };
 use crate::project::{load_project, save_project, ProjectFile};
 
+const EVENT_BUS_CAPACITY: usize = 256;
+
 /// Thread-safe multi-document aggregate root registry isolating state per [`DocId`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct DocRegistry {
     docs: Arc<DashMap<DocId, Arc<DocActor>>>,
+    events: broadcast::Sender<DocEvent>,
+}
+
+impl Default for DocRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl DocRegistry {
     /// Creates a new empty multi-document registry.
     pub fn new() -> Self {
-        Self::default()
+        let (events, _) = broadcast::channel(EVENT_BUS_CAPACITY);
+        Self {
+            docs: Arc::new(DashMap::new()),
+            events,
+        }
+    }
+
+    /// Subscribes to non-blocking document lifecycle, rebuild, and selection events.
+    pub fn subscribe_events(&self) -> broadcast::Receiver<DocEvent> {
+        self.events.subscribe()
     }
 
     /// Creates a new empty parametric document under `doc_id` (or a generated UUIDv4 if `None`).
@@ -37,7 +57,7 @@ impl DocRegistry {
     ) -> Result<DocId, DocError> {
         let id = resolve_doc_id(doc_id)?;
         let doc_name = name.unwrap_or_else(|| "Untitled".to_string());
-        let project = ProjectFile::new(doc_name);
+        let project = ProjectFile::new(doc_name.clone());
         let evaluated = EvaluatedPart {
             part_id: project.part.part_id.clone(),
             bodies: BTreeMap::new(),
@@ -47,20 +67,25 @@ impl DocRegistry {
             feature_statuses: Vec::new(),
             rebuild_report: RebuildReport::default(),
         };
-        let actor = Arc::new(DocActor::new(
+        let actor = Arc::new(DocActor::with_events(
             id.clone(),
             project,
             evaluated,
             FeatureSnapshotCache::default(),
+            self.events.clone(),
         ));
 
         match self.docs.entry(id.clone()) {
-            Entry::Occupied(_) => Err(DocError::DocAlreadyExists(id.0)),
+            Entry::Occupied(_) => return Err(DocError::DocAlreadyExists(id.0)),
             Entry::Vacant(slot) => {
-                slot.insert(actor);
-                Ok(id)
+                drop(slot.insert(actor));
             }
         }
+        let _ = self.events.send(DocEvent::DocCreated {
+            doc_id: id.clone(),
+            name: doc_name,
+        });
+        Ok(id)
     }
 
     /// Loads a `.scadproj` or `.json` project from `path`, rebuilds it on a blocking worker,
@@ -86,14 +111,25 @@ impl DocRegistry {
         .await
         .map_err(|e| DocError::InvalidInput(format!("open_doc worker task panicked: {e}")))??;
 
-        let actor = Arc::new(DocActor::new(id.clone(), project, evaluated, cache));
+        let doc_name = project.doc_name.clone();
+        let actor = Arc::new(DocActor::with_events(
+            id.clone(),
+            project,
+            evaluated,
+            cache,
+            self.events.clone(),
+        ));
         match self.docs.entry(id.clone()) {
-            Entry::Occupied(_) => Err(DocError::DocAlreadyExists(id.0)),
+            Entry::Occupied(_) => return Err(DocError::DocAlreadyExists(id.0)),
             Entry::Vacant(slot) => {
-                slot.insert(actor);
-                Ok(id)
+                drop(slot.insert(actor));
             }
         }
+        let _ = self.events.send(DocEvent::DocOpened {
+            doc_id: id.clone(),
+            name: doc_name,
+        });
+        Ok(id)
     }
 
     /// Saves the document's current committed [`ProjectFile`] atomically to `path`.
@@ -110,10 +146,14 @@ impl DocRegistry {
 
     /// Unregisters `doc_id` from the registry, returning `DocNotFound` if absent.
     pub async fn close_doc(&self, doc_id: &DocId) -> Result<(), DocError> {
-        self.docs
-            .remove(doc_id)
-            .map(|_| ())
-            .ok_or_else(|| DocError::DocNotFound(doc_id.0.clone()))
+        if self.docs.remove(doc_id).is_some() {
+            let _ = self.events.send(DocEvent::DocClosed {
+                doc_id: doc_id.clone(),
+            });
+            Ok(())
+        } else {
+            Err(DocError::DocNotFound(doc_id.0.clone()))
+        }
     }
 
     /// Lists summaries for all open documents deterministically sorted by `doc_id`.

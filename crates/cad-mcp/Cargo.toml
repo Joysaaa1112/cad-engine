@@ -5,11 +5,12 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64 = "0.23"
 cad-doc = { path = "../cad-doc" }
 cad-render = { path = "../cad-render" }
 cad-types = { path = "../cad-types" }
+futures-util = "0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json"] }
 rmcp = { version = "3.15", features = ["server", "macros", "transport-io", "transport-streamable-http-server"] }
 schemars.workspace = true
@@ -19,3 +20,6 @@ tokio.workspace = true
 tokio-util = "0.7"
 tracing.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+tokio-tungstenite = "0.26"

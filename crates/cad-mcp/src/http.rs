@@ -13,12 +13,13 @@ use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::tools::CadMcpServer;
+use crate::ws::ws_upgrade_handler;
 
 async fn health_handler() -> Json<Value> {
     Json(json!({ "status": "ok" }))
 }
 
-/// Serves `CadMcpServer` over MCP Streamable HTTP at `/mcp` and `GET /health` on `addr`.
+/// Serves `CadMcpServer` over MCP Streamable HTTP at `/mcp`, `GET /ws` WebSocket sync, and `GET /health` on `addr`.
 ///
 /// Returns the bound local socket address and a oneshot sender that triggers
 /// graceful HTTP and session shutdown when signaled or dropped.
@@ -29,10 +30,11 @@ pub async fn serve_http(
 ) -> anyhow::Result<(SocketAddr, oneshot::Sender<()>)> {
     let ct = CancellationToken::new();
     let config = StreamableHttpServerConfig::default().with_cancellation_token(ct.clone());
+    let mcp_registry = Arc::clone(&registry);
     let service = StreamableHttpService::new(
         move || {
             Ok(CadMcpServer::new(
-                Arc::clone(&registry),
+                Arc::clone(&mcp_registry),
                 Arc::clone(&renderer),
             ))
         },
@@ -42,7 +44,9 @@ pub async fn serve_http(
 
     let router = Router::new()
         .route("/health", get(health_handler))
-        .route_service("/mcp", service);
+        .route("/ws", get(ws_upgrade_handler))
+        .route_service("/mcp", service)
+        .with_state(registry);
     let listener = TcpListener::bind(addr).await?;
     let local_addr = listener.local_addr()?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();

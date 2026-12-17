@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cad_doc::{
-    load_project, save_project, CommandOutcome, DocCommand, DocQuery, DocRegistry, DocSummary,
-    EvaluatedDocSnapshot, ExportFormat, MeasureQuery, ProjectFile, QueryResult, TxOutcome,
+    load_project, save_project, CommandOutcome, DocCommand, DocEvent, DocQuery, DocRegistry,
+    DocSummary, EvaluatedDocSnapshot, ExportFormat, MeasureQuery, ProjectFile, QueryResult,
+    TxOutcome,
 };
 use cad_feature::{
     DatumPlaneSpec, ExprOrVal, ExtrudeOp, FeatureEvalStatus, FeatureKind, FeatureNode, ParamDef,
@@ -18,6 +19,7 @@ use cad_types::{
     AxisDirection, CurveKind, DihedralKind, DocError, DocId, FeatureId, RankOrder,
     SemanticSelector, SurfaceKind, TopoKind, TopoName, TopoRef, TopoRole, TopoSelector,
 };
+use tokio::sync::broadcast::error::{RecvError, TryRecvError};
 
 fn assert_send_sync<T: Send + Sync>() {}
 
@@ -286,6 +288,7 @@ async fn test_atomic_tx_rollback_on_mid_batch_failure() {
 
     // Case A: step 0 mutates width=90, step 1 clears selection + adds hole sketch,
     // step 2 adds an impossible fillet radius (500 mm on 20 mm block) -> OCCT kernel failure.
+    let mut rollback_rx = registry.subscribe_events();
     let mut bad_radius_params = BTreeMap::new();
     bad_radius_params.insert("width".to_string(), mm_param("90"));
     bad_radius_params.insert("fillet_r".to_string(), mm_param("500"));
@@ -408,6 +411,10 @@ async fn test_atomic_tx_rollback_on_mid_batch_failure() {
     assert_eq!(post_snap_b.version, pre_snap.version);
     assert_eq!(post_snap_b.project, pre_snap.project);
     assert_eq!(post_snap_b.active_selection, initial_sel);
+    assert!(
+        matches!(rollback_rx.try_recv(), Err(TryRecvError::Empty)),
+        "failed execute_tx rollbacks must emit zero DocEvents"
+    );
 
     // Verify Undo stack remained identical to pre-tx state (undo removes f2_base_boss, then redo restores 48000).
     let undo_out = registry
@@ -1813,4 +1820,727 @@ async fn test_upsert_sketch_atomic_rollback_and_multi_step_in_execute_tx() {
     let post_fail_b = registry.snapshot(&doc_id).await.unwrap();
     assert_eq!(post_fail_b.version, pre_fail_snap.version);
     assert_eq!(post_fail_b.project, pre_fail_snap.project);
+}
+
+#[tokio::test]
+async fn test_doc_events_emit_lifecycle_dirty_bodies_and_selection() {
+    let _ = schemars::schema_for!(DocEvent);
+    let tmp = TempDirGuard::new("doc_events");
+    let registry = DocRegistry::new();
+    let mut rx = registry.subscribe_events();
+    let doc_id = DocId("doc-events-lifecycle".to_string());
+
+    // 1. DocCreated
+    registry
+        .create_doc(Some(doc_id.clone()), Some("EventPart".to_string()))
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocCreated {
+            doc_id: doc_id.clone(),
+            name: "EventPart".to_string(),
+        }
+    );
+
+    // 2. Build body_0 -> dirty_bodies == ["body_0"], removed_bodies == []
+    let mut params = BTreeMap::new();
+    params.insert("w0".to_string(), mm_param("40"));
+    params.insert("d0".to_string(), mm_param("30"));
+    params.insert("h0".to_string(), mm_param("10"));
+    params.insert("w1".to_string(), mm_param("20"));
+    params.insert("d1".to_string(), mm_param("20"));
+    params.insert("h1".to_string(), mm_param("15"));
+    let out_body0 = registry
+        .execute_tx(
+            &doc_id,
+            vec![
+                DocCommand::SetParams { params },
+                DocCommand::AddFeature {
+                    node: base_sketch_node("sk0", "w0", "d0"),
+                    after: None,
+                },
+                DocCommand::AddFeature {
+                    node: base_boss_node("ex0", "sk0", "h0"),
+                    after: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocUpdated {
+            doc_id: doc_id.clone(),
+            version: out_body0.version,
+            dirty_bodies: vec!["body_0".to_string()],
+            removed_bodies: Vec::new(),
+        }
+    );
+
+    // 3. Add an independent second body ("body_1") via NewBody -> ONLY "body_1" is dirty!
+    let mut sk1_doc = SketchDoc::default();
+    sk1_doc.expand_macro(&SketchMacro::RectangleCenter {
+        cx: 100.0,
+        cy: 0.0,
+        width: DimValue::Param("w1".to_string()),
+        height: DimValue::Param("d1".to_string()),
+        construction: false,
+    });
+    let out_body1 = registry
+        .execute_tx(
+            &doc_id,
+            vec![
+                DocCommand::AddFeature {
+                    node: FeatureNode {
+                        id: FeatureId("sk1".to_string()),
+                        name: "Second Sketch".to_string(),
+                        kind: FeatureKind::Sketch {
+                            support: SketchSupport::Plane(PlaneRef::StandardXY),
+                            doc: sk1_doc,
+                        },
+                        suppressed: false,
+                    },
+                    after: None,
+                },
+                DocCommand::AddFeature {
+                    node: FeatureNode {
+                        id: FeatureId("ex1".to_string()),
+                        name: "Second Body".to_string(),
+                        kind: FeatureKind::Extrude {
+                            sketch_id: FeatureId("sk1".to_string()),
+                            profile_id: None,
+                            depth: ExprOrVal::Expr("h1".to_string()),
+                            operation: ExtrudeOp::NewBody,
+                            symmetric: false,
+                            flip_direction: false,
+                            target_body: None,
+                        },
+                        suppressed: false,
+                    },
+                    after: None,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocUpdated {
+            doc_id: doc_id.clone(),
+            version: out_body1.version,
+            dirty_bodies: vec!["body_1".to_string()],
+            removed_bodies: Vec::new(),
+        }
+    );
+
+    // 4. Mutate only h1 -> body_0 hits cache and remains clean; only body_1 is dirty.
+    let mut resize_b1 = BTreeMap::new();
+    resize_b1.insert("h1".to_string(), mm_param("25"));
+    let out_resize = registry
+        .execute(&doc_id, DocCommand::SetParams { params: resize_b1 })
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocUpdated {
+            doc_id: doc_id.clone(),
+            version: out_resize.version,
+            dirty_bodies: vec!["body_1".to_string()],
+            removed_bodies: Vec::new(),
+        }
+    );
+
+    // 5. Mutate an unused parameter -> dirty_bodies is empty and removed_bodies is empty.
+    let mut unused_param = BTreeMap::new();
+    unused_param.insert("unused_note".to_string(), mm_param("42"));
+    let out_unused = registry
+        .execute(
+            &doc_id,
+            DocCommand::SetParams {
+                params: unused_param,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocUpdated {
+            doc_id: doc_id.clone(),
+            version: out_unused.version,
+            dirty_bodies: Vec::new(),
+            removed_bodies: Vec::new(),
+        }
+    );
+
+    // 6. Suppress ex1 -> removed_bodies == ["body_1"], dirty_bodies == []
+    let out_sup = registry
+        .execute(
+            &doc_id,
+            DocCommand::SuppressFeature {
+                id: FeatureId("ex1".to_string()),
+                suppressed: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocUpdated {
+            doc_id: doc_id.clone(),
+            version: out_sup.version,
+            dirty_bodies: Vec::new(),
+            removed_bodies: vec!["body_1".to_string()],
+        }
+    );
+
+    // 7. Selection-only command emits SelectionChanged (no DocUpdated)
+    let faces = match registry
+        .query(
+            &doc_id,
+            DocQuery::InspectTopology {
+                body: Some("body_0".to_string()),
+                feature_id: None,
+                kind: Some(TopoKind::Face),
+            },
+        )
+        .await
+        .unwrap()
+    {
+        QueryResult::Topology { faces, .. } => faces,
+        other => panic!("expected Topology, got {other:?}"),
+    };
+    let sel = vec![faces[0].topo_ref.clone()];
+    registry
+        .execute(
+            &doc_id,
+            DocCommand::SetSelection {
+                selection: sel.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::SelectionChanged {
+            doc_id: doc_id.clone(),
+            selection: sel,
+        }
+    );
+
+    // 8. Mixed model + selection tx emits DocUpdated + SelectionChanged
+    let sel2 = vec![faces[1].topo_ref.clone()];
+    let mut widen = BTreeMap::new();
+    widen.insert("w0".to_string(), mm_param("45"));
+    let out_mixed = registry
+        .execute_tx(
+            &doc_id,
+            vec![
+                DocCommand::SetParams { params: widen },
+                DocCommand::SetSelection {
+                    selection: sel2.clone(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocUpdated {
+            doc_id: doc_id.clone(),
+            version: out_mixed.version,
+            dirty_bodies: vec!["body_0".to_string()],
+            removed_bodies: Vec::new(),
+        }
+    );
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::SelectionChanged {
+            doc_id: doc_id.clone(),
+            selection: sel2,
+        }
+    );
+
+    // 9. Save, close (DocClosed), failing close emits nothing, reopen (DocOpened)
+    let save_path = tmp.path().join("event_part.scadproj");
+    registry.save_doc(&doc_id, &save_path).await.unwrap();
+    registry.close_doc(&doc_id).await.unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocClosed {
+            doc_id: doc_id.clone(),
+        }
+    );
+    assert!(matches!(
+        registry.close_doc(&doc_id).await,
+        Err(DocError::DocNotFound(_))
+    ));
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+
+    let reopened_id = DocId("doc-events-reopened".to_string());
+    registry
+        .open_doc(&save_path, Some(reopened_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocOpened {
+            doc_id: reopened_id,
+            name: "EventPart".to_string(),
+        }
+    );
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+}
+
+#[tokio::test]
+async fn test_pick_topo_and_pick_and_select_resolve_persistent_refs() {
+    let registry = DocRegistry::new();
+    let doc_id = DocId("doc-pick-topo".to_string());
+
+    // Empty doc with no active body matches InspectTopology error semantics
+    registry
+        .create_doc(Some(doc_id.clone()), Some("PickPart".to_string()))
+        .await
+        .unwrap();
+    assert!(matches!(
+        registry
+            .query(
+                &doc_id,
+                DocQuery::PickTopo {
+                    body: None,
+                    kind: TopoKind::Face,
+                    index: 0,
+                },
+            )
+            .await,
+        Err(DocError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        registry
+            .execute(
+                &doc_id,
+                DocCommand::PickAndSelect {
+                    body: None,
+                    kind: TopoKind::Face,
+                    index: 0,
+                    append: false,
+                },
+            )
+            .await,
+        Err(DocError::InvalidInput(_))
+    ));
+
+    populate_box_doc(&registry, &doc_id, "60", "40", "20").await;
+    let snap = registry.snapshot(&doc_id).await.unwrap();
+    let (expected_faces, expected_edges) = match registry
+        .query(
+            &doc_id,
+            DocQuery::InspectTopology {
+                body: None,
+                feature_id: None,
+                kind: None,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        QueryResult::Topology { faces, edges, .. } => (faces, edges),
+        other => panic!("expected Topology, got {other:?}"),
+    };
+    assert_eq!(expected_faces.len(), 6);
+    assert_eq!(expected_edges.len(), 12);
+
+    // 1. Lock-free PickTopo resolves Face and Edge items matching InspectTopology
+    let pick_face_0 = registry
+        .query(
+            &doc_id,
+            DocQuery::PickTopo {
+                body: None,
+                kind: TopoKind::Face,
+                index: 0,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pick_face_0,
+        QueryResult::Pick {
+            body: "body_0".to_string(),
+            item: Some(expected_faces[0].clone()),
+        }
+    );
+
+    let pick_edge_3 = registry
+        .query(
+            &doc_id,
+            DocQuery::PickTopo {
+                body: Some("body_0".to_string()),
+                kind: TopoKind::Edge,
+                index: 3,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        pick_edge_3,
+        QueryResult::Pick {
+            body: "body_0".to_string(),
+            item: Some(expected_edges[3].clone()),
+        }
+    );
+
+    // Out-of-range index & Vertex return item: None on PickTopo
+    assert_eq!(
+        registry
+            .query(
+                &doc_id,
+                DocQuery::PickTopo {
+                    body: None,
+                    kind: TopoKind::Face,
+                    index: 999,
+                },
+            )
+            .await
+            .unwrap(),
+        QueryResult::Pick {
+            body: "body_0".to_string(),
+            item: None,
+        }
+    );
+    assert_eq!(
+        registry
+            .query(
+                &doc_id,
+                DocQuery::PickTopo {
+                    body: None,
+                    kind: TopoKind::Vertex,
+                    index: 0,
+                },
+            )
+            .await
+            .unwrap(),
+        QueryResult::Pick {
+            body: "body_0".to_string(),
+            item: None,
+        }
+    );
+    assert!(matches!(
+        registry
+            .query(
+                &doc_id,
+                DocQuery::PickTopo {
+                    body: Some("missing_body".to_string()),
+                    kind: TopoKind::Face,
+                    index: 0,
+                },
+            )
+            .await,
+        Err(DocError::InvalidInput(_))
+    ));
+
+    // 2. PickAndSelect mutates active_selection atomically, emits SelectionChanged, and skips undo stack
+    let mut rx = registry.subscribe_events();
+    let pre_ver = snap.version;
+
+    let out1 = registry
+        .execute(
+            &doc_id,
+            DocCommand::PickAndSelect {
+                body: None,
+                kind: TopoKind::Face,
+                index: 0,
+                append: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out1.version, pre_ver + 1);
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::SelectionChanged {
+            doc_id: doc_id.clone(),
+            selection: vec![expected_faces[0].topo_ref.clone()],
+        }
+    );
+
+    // Append a second face
+    let out2 = registry
+        .execute(
+            &doc_id,
+            DocCommand::PickAndSelect {
+                body: None,
+                kind: TopoKind::Face,
+                index: 1,
+                append: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(out2.version, pre_ver + 2);
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::SelectionChanged {
+            doc_id: doc_id.clone(),
+            selection: vec![
+                expected_faces[0].topo_ref.clone(),
+                expected_faces[1].topo_ref.clone(),
+            ],
+        }
+    );
+
+    // Appending an already-selected face must deduplicate
+    registry
+        .execute(
+            &doc_id,
+            DocCommand::PickAndSelect {
+                body: None,
+                kind: TopoKind::Face,
+                index: 1,
+                append: true,
+            },
+        )
+        .await
+        .unwrap();
+    let sel_after_dup = match registry
+        .query(&doc_id, DocQuery::GetSelection)
+        .await
+        .unwrap()
+    {
+        QueryResult::Selection(s) => s,
+        other => panic!("expected Selection, got {other:?}"),
+    };
+    assert_eq!(
+        sel_after_dup,
+        vec![
+            expected_faces[0].topo_ref.clone(),
+            expected_faces[1].topo_ref.clone(),
+        ]
+    );
+    let _ = rx.recv().await.unwrap();
+
+    // Non-append replaces selection with edge 3
+    registry
+        .execute(
+            &doc_id,
+            DocCommand::PickAndSelect {
+                body: None,
+                kind: TopoKind::Edge,
+                index: 3,
+                append: false,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::SelectionChanged {
+            doc_id: doc_id.clone(),
+            selection: vec![expected_edges[3].topo_ref.clone()],
+        }
+    );
+
+    // Out-of-range & Vertex PickAndSelect return InvalidInput, preserve selection, emit 0 events
+    assert!(matches!(
+        registry
+            .execute(
+                &doc_id,
+                DocCommand::PickAndSelect {
+                    body: None,
+                    kind: TopoKind::Face,
+                    index: 999,
+                    append: false,
+                },
+            )
+            .await,
+        Err(DocError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        registry
+            .execute(
+                &doc_id,
+                DocCommand::PickAndSelect {
+                    body: None,
+                    kind: TopoKind::Vertex,
+                    index: 0,
+                    append: false,
+                },
+            )
+            .await,
+        Err(DocError::InvalidInput(_))
+    ));
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(
+        registry.snapshot(&doc_id).await.unwrap().active_selection,
+        vec![expected_edges[3].topo_ref.clone()]
+    );
+
+    // Failing batch with PickAndSelect rolls back selection and emits 0 events
+    assert!(matches!(
+        registry
+            .execute_tx(
+                &doc_id,
+                vec![
+                    DocCommand::PickAndSelect {
+                        body: None,
+                        kind: TopoKind::Face,
+                        index: 0,
+                        append: false,
+                    },
+                    DocCommand::PickAndSelect {
+                        body: None,
+                        kind: TopoKind::Face,
+                        index: 999,
+                        append: true,
+                    },
+                ],
+            )
+            .await,
+        Err(DocError::TransactionFailed { step_index: 1, .. })
+    ));
+    assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+    assert_eq!(
+        registry.snapshot(&doc_id).await.unwrap().active_selection,
+        vec![expected_edges[3].topo_ref.clone()]
+    );
+
+    // Multi-step execute_tx building a second body and picking its face in the same tx
+    let mut sk_b1 = SketchDoc::default();
+    sk_b1.expand_macro(&SketchMacro::RectangleCenter {
+        cx: 100.0,
+        cy: 0.0,
+        width: DimValue::Literal(12.0),
+        height: DimValue::Literal(12.0),
+        construction: false,
+    });
+    let tx_b1 = registry
+        .execute_tx(
+            &doc_id,
+            vec![
+                DocCommand::AddFeature {
+                    node: FeatureNode {
+                        id: FeatureId("f3_b1_sk".to_string()),
+                        name: "B1 Sketch".to_string(),
+                        kind: FeatureKind::Sketch {
+                            support: SketchSupport::Plane(PlaneRef::StandardXY),
+                            doc: sk_b1,
+                        },
+                        suppressed: false,
+                    },
+                    after: None,
+                },
+                DocCommand::AddFeature {
+                    node: FeatureNode {
+                        id: FeatureId("f4_b1_ex".to_string()),
+                        name: "B1 Extrude".to_string(),
+                        kind: FeatureKind::Extrude {
+                            sketch_id: FeatureId("f3_b1_sk".to_string()),
+                            profile_id: None,
+                            depth: ExprOrVal::Value(10.0),
+                            operation: ExtrudeOp::NewBody,
+                            symmetric: false,
+                            flip_direction: false,
+                            target_body: None,
+                        },
+                        suppressed: false,
+                    },
+                    after: None,
+                },
+                DocCommand::PickAndSelect {
+                    body: Some("body_1".to_string()),
+                    kind: TopoKind::Face,
+                    index: 0,
+                    append: false,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let pick_b1 = match registry
+        .query(
+            &doc_id,
+            DocQuery::PickTopo {
+                body: Some("body_1".to_string()),
+                kind: TopoKind::Face,
+                index: 0,
+            },
+        )
+        .await
+        .unwrap()
+    {
+        QueryResult::Pick { body, item } => {
+            assert_eq!(body, "body_1");
+            item.expect("body_1 face 0 should exist")
+        }
+        other => panic!("expected Pick, got {other:?}"),
+    };
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocUpdated {
+            doc_id: doc_id.clone(),
+            version: tx_b1.version,
+            dirty_bodies: vec!["body_1".to_string()],
+            removed_bodies: Vec::new(),
+        }
+    );
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::SelectionChanged {
+            doc_id: doc_id.clone(),
+            selection: vec![pick_b1.topo_ref.clone()],
+        }
+    );
+
+    // Undo pops f4_b1_ex + f3_b1_sk (the NewBody tx), NOT PickAndSelect
+    let undo_out = registry.execute(&doc_id, DocCommand::Undo).await.unwrap();
+    assert_eq!(undo_out.primary_body.as_deref(), Some("body_0"));
+    assert_eq!(
+        rx.recv().await.unwrap(),
+        DocEvent::DocUpdated {
+            doc_id: doc_id.clone(),
+            version: undo_out.version,
+            dirty_bodies: Vec::new(),
+            removed_bodies: vec!["body_1".to_string()],
+        }
+    );
+    let undo_out_2 = registry.execute(&doc_id, DocCommand::Undo).await.unwrap();
+    assert!(undo_out_2.primary_body.is_none());
+}
+
+#[tokio::test]
+async fn test_broadcast_does_not_block_when_subscriber_lags() {
+    let registry = DocRegistry::new();
+    let doc_id = DocId("doc-lag-test".to_string());
+    let mut slow_rx = registry.subscribe_events();
+
+    registry
+        .create_doc(Some(doc_id.clone()), Some("LagPart".to_string()))
+        .await
+        .unwrap();
+    populate_box_doc(&registry, &doc_id, "40", "30", "20").await;
+
+    // Fire 320 mutations while `slow_rx` sits completely unread (broadcast capacity = 256).
+    let mut final_version = 0;
+    for i in 1..=320_u32 {
+        let mut params = BTreeMap::new();
+        params.insert("width".to_string(), mm_param(&format!("{}", 40 + (i % 10))));
+        let out = registry
+            .execute(&doc_id, DocCommand::SetParams { params })
+            .await
+            .expect("lagged subscriber must never block or fail DocRegistry::execute");
+        final_version = out.version;
+    }
+
+    // Slow receiver observes RecvError::Lagged and can still catch up to the latest retained events.
+    match slow_rx.recv().await {
+        Err(RecvError::Lagged(skipped)) => assert!(skipped > 0),
+        other => panic!("expected RecvError::Lagged, got {other:?}"),
+    }
+
+    let mut latest_version = 0;
+    while let Ok(ev) = slow_rx.try_recv() {
+        if let DocEvent::DocUpdated { version, .. } = ev {
+            latest_version = version;
+        }
+    }
+    assert_eq!(latest_version, final_version);
 }
