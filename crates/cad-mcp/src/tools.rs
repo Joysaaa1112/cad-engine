@@ -42,7 +42,7 @@ impl From<DocError> for McpErrorPayload {
     }
 }
 
-fn doc_error_code(err: &DocError) -> &'static str {
+pub(crate) fn doc_error_code(err: &DocError) -> &'static str {
     match err {
         DocError::Kernel(_) => "Kernel",
         DocError::DocNotFound(_) => "DocNotFound",

@@ -10,6 +10,8 @@ use rmcp::ServiceExt;
 pub mod http;
 pub mod proxy;
 pub mod tools;
+pub mod ws;
+pub mod ws_protocol;
 
 pub use http::serve_http;
 pub use proxy::serve_stdio_proxy;
@@ -20,6 +22,11 @@ pub use tools::{
     FeatureEditParams, FeatureReorderParams, FeatureSuppressParams, InspectTopologyParams,
     LabelLegendEntry, McpErrorPayload, MeasureParams, OptionalDocParams, ParamSetParams,
     RenderViewMetadata, RenderViewParams, RollbackSetParams, SketchUpsertParams, TxApplyParams,
+};
+pub use ws::build_selection_items;
+pub use ws_protocol::{
+    decode_mesh_frame, encode_mesh_frame, DecodedMeshFrame, WsClientMessage, WsServerMessage,
+    CMESH_MAGIC, CMESH_VERSION,
 };
 
 /// Serves an isolated `CadMcpServer` directly over newline-delimited JSON-RPC on `stdin`/`stdout`.
