@@ -11,6 +11,7 @@ members = [
     "crates/cad-mcp",
     "crates/cad-cli",
 ]
+exclude = ["apps/viewport/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

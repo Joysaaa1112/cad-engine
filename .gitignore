@@ -9,3 +9,5 @@
 Thumbs.db
 /apps/viewport/node_modules/
 /apps/viewport/dist/
+/apps/viewport/src-tauri/target/
+/apps/viewport/src-tauri/gen/
