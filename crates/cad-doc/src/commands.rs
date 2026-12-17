@@ -65,6 +65,15 @@ pub enum DocCommand {
     },
     /// Updates the document's active topological selection.
     SetSelection { selection: Vec<TopoRef> },
+    /// Picks a topological face or edge on a body by 0-based index and updates active selection.
+    PickAndSelect {
+        #[serde(default)]
+        body: Option<String>,
+        kind: TopoKind,
+        index: u32,
+        #[serde(default)]
+        append: bool,
+    },
     /// Restores the previous document state from the undo stack.
     Undo,
     /// Re-applies the next document state from the redo stack.
@@ -106,6 +115,12 @@ pub enum DocQuery {
     },
     Measure(MeasureQuery),
     GetSelection,
+    PickTopo {
+        #[serde(default)]
+        body: Option<String>,
+        kind: TopoKind,
+        index: u32,
+    },
     GetMesh {
         #[serde(default)]
         body: Option<String>,
@@ -172,6 +187,10 @@ pub enum QueryResult {
     Mass(MassProperties),
     Distance(DistanceResult),
     Selection(Vec<TopoRef>),
+    Pick {
+        body: String,
+        item: Option<TopoInspectItem>,
+    },
     Mesh {
         body: String,
         mesh: TessellatedMesh,
