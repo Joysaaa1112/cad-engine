@@ -681,10 +681,15 @@ async fn m2_viewport_mcp_closed_loop_acceptance() {
         .await
         .expect("WS SelectionState wait")
     {
-        WsItem::Json(WsServerMessage::SelectionState { doc_id, items }) => {
+        WsItem::Json(WsServerMessage::SelectionState {
+            doc_id,
+            items,
+            bodies,
+        }) => {
             assert_eq!(doc_id, doc_a);
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].index, top_edge_idx);
+            assert_eq!(bodies, vec!["body_0".to_string()]);
             items[0].topo_ref.clone()
         }
         other => panic!("expected SelectionState after Pick, got {other:?}"),

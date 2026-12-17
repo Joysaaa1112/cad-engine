@@ -597,6 +597,7 @@ async fn test_ws_subscribe_switch_and_multi_doc_isolation() {
         WsServerMessage::SelectionState {
             doc_id: "doc-alpha".to_string(),
             items: Vec::new(),
+            bodies: Vec::new(),
         }
     );
 
@@ -711,10 +712,15 @@ async fn test_ws_subscribe_switch_and_multi_doc_isolation() {
     assert_eq!(dec_b.doc_id, "doc-beta");
     assert_eq!(dec_b.body_name, "body_0");
     match ws_next_json(&mut ws).await {
-        WsServerMessage::SelectionState { doc_id, items } => {
+        WsServerMessage::SelectionState {
+            doc_id,
+            items,
+            bodies,
+        } => {
             assert_eq!(doc_id, "doc-beta");
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].index, 0);
+            assert_eq!(bodies, vec!["body_0".to_string()]);
         }
         other => panic!("expected SelectionState for doc_b, got {other:?}"),
     }
@@ -853,10 +859,15 @@ async fn test_ws_pick_hover_and_mcp_viewport_get_selection_roundtrip() {
     )
     .await;
     match ws_next_json(&mut ws).await {
-        WsServerMessage::SelectionState { doc_id: d, items } => {
+        WsServerMessage::SelectionState {
+            doc_id: d,
+            items,
+            bodies,
+        } => {
             assert_eq!(d, "doc-pick-ws");
             assert_eq!(items.len(), 1);
             assert_eq!(items[0], hovered_item);
+            assert_eq!(bodies, vec!["body_0".to_string()]);
         }
         other => panic!("expected SelectionState, got {other:?}"),
     }
@@ -899,10 +910,11 @@ async fn test_ws_pick_hover_and_mcp_viewport_get_selection_roundtrip() {
     )
     .await;
     match ws_next_json(&mut ws).await {
-        WsServerMessage::SelectionState { items, .. } => {
+        WsServerMessage::SelectionState { items, bodies, .. } => {
             assert_eq!(items.len(), 2);
             assert_eq!(items[0].topo_ref, hovered_item.topo_ref);
             assert_eq!(items[1].topo_ref, expected_edge_ref);
+            assert_eq!(bodies, vec!["body_0".to_string(), "body_0".to_string()]);
         }
         other => panic!("expected SelectionState with 2 items, got {other:?}"),
     }
@@ -946,6 +958,7 @@ async fn test_ws_pick_hover_and_mcp_viewport_get_selection_roundtrip() {
         WsServerMessage::SelectionState {
             doc_id: "doc-pick-ws".to_string(),
             items: Vec::new(),
+            bodies: Vec::new(),
         }
     );
     let mcp_sel_empty = mcp
@@ -1234,6 +1247,125 @@ async fn test_ws_param_rollback_suppress_undo_redo_and_lag_recovery() {
         }
         other => panic!("expected DocsList after lag recovery, got {other:?}"),
     }
+
+    let _ = shutdown_tx.send(());
+}
+
+#[tokio::test]
+async fn test_ws_multi_body_selection_state_attributes_each_body() {
+    let registry = Arc::new(DocRegistry::new());
+    let renderer = Arc::new(HeadlessRenderer::new().expect("renderer init"));
+    let doc_id = DocId("doc-multibody-ws".to_string());
+    registry
+        .create_doc(Some(doc_id.clone()), Some("MultiBodyWs".to_string()))
+        .await
+        .unwrap();
+    populate_box_doc(&registry, &doc_id, "20", "20", "10").await;
+    add_second_box_body(&registry, &doc_id, "f3_sk2", "f4_ex2", "h2", "12").await;
+
+    let (addr, shutdown_tx) = serve_http(
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        Arc::clone(&registry),
+        renderer,
+    )
+    .await
+    .expect("serve_http");
+
+    let mut ws = ws_connect(addr).await;
+    let _ = ws_next_json(&mut ws).await; // initial DocsList
+
+    ws_send(
+        &mut ws,
+        &WsClientMessage::Subscribe {
+            doc_id: doc_id.0.clone(),
+        },
+    )
+    .await;
+    let _ = ws_next_json(&mut ws).await; // DocState
+    let _ = ws_next_binary(&mut ws).await; // body_0 CMESH1
+    let _ = ws_next_binary(&mut ws).await; // body_1 CMESH1
+    assert_eq!(
+        ws_next_json(&mut ws).await,
+        WsServerMessage::SelectionState {
+            doc_id: doc_id.0.clone(),
+            items: Vec::new(),
+            bodies: Vec::new(),
+        }
+    );
+
+    // Pick face 0 on secondary body_1 -> SelectionState attributes ["body_1"]
+    ws_send(
+        &mut ws,
+        &WsClientMessage::Pick {
+            doc_id: doc_id.0.clone(),
+            body: Some("body_1".to_string()),
+            kind: TopoKind::Face,
+            index: 0,
+            append: false,
+            hover: false,
+        },
+    )
+    .await;
+    match ws_next_json(&mut ws).await {
+        WsServerMessage::SelectionState {
+            doc_id: d,
+            items,
+            bodies,
+        } => {
+            assert_eq!(d, doc_id.0);
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0].index, 0);
+            assert_eq!(items[0].signature.kind, TopoKind::Face);
+            assert_eq!(bodies, vec!["body_1".to_string()]);
+        }
+        other => panic!("expected SelectionState for body_1 face, got {other:?}"),
+    }
+
+    // Shift+pick edge 2 on body_0 -> SelectionState attributes ["body_1", "body_0"]
+    ws_send(
+        &mut ws,
+        &WsClientMessage::Pick {
+            doc_id: doc_id.0.clone(),
+            body: Some("body_0".to_string()),
+            kind: TopoKind::Edge,
+            index: 2,
+            append: true,
+            hover: false,
+        },
+    )
+    .await;
+    match ws_next_json(&mut ws).await {
+        WsServerMessage::SelectionState {
+            doc_id: d,
+            items,
+            bodies,
+        } => {
+            assert_eq!(d, doc_id.0);
+            assert_eq!(items.len(), 2);
+            assert_eq!(items[0].index, 0);
+            assert_eq!(items[1].index, 2);
+            assert_eq!(items[1].signature.kind, TopoKind::Edge);
+            assert_eq!(bodies, vec!["body_1".to_string(), "body_0".to_string()]);
+        }
+        other => panic!("expected SelectionState for multi-body append, got {other:?}"),
+    }
+
+    // ClearSelection empties both items and bodies
+    ws_send(
+        &mut ws,
+        &WsClientMessage::ClearSelection {
+            doc_id: doc_id.0.clone(),
+        },
+    )
+    .await;
+    assert_eq!(
+        ws_next_json(&mut ws).await,
+        WsServerMessage::SelectionState {
+            doc_id: doc_id.0.clone(),
+            items: Vec::new(),
+            bodies: Vec::new(),
+        }
+    );
 
     let _ = shutdown_tx.send(());
 }

@@ -28,6 +28,7 @@ export interface ViewportState {
   docStates: Record<string, DocStatePayload>;
   meshesByDoc: Record<string, Record<string, DecodedBodyMesh>>;
   selectionByDoc: Record<string, TopoInspectItem[]>;
+  selectionBodiesByDoc: Record<string, string[]>;
   hoverInfo: HoverInfoPayload | null;
   sectionPlane: SectionPlaneState;
   lastError: WsErrorPayload | null;
@@ -73,6 +74,7 @@ export function initialViewportState(): ViewportState {
     docStates: {},
     meshesByDoc: {},
     selectionByDoc: {},
+    selectionBodiesByDoc: {},
     hoverInfo: null,
     sectionPlane: {
       enabled: false,
@@ -150,6 +152,10 @@ function handleServerMessage(
         docStates: pruneRecordByIds(state.docStates, validIds),
         meshesByDoc: pruneRecordByIds(state.meshesByDoc, validIds),
         selectionByDoc: pruneRecordByIds(state.selectionByDoc, validIds),
+        selectionBodiesByDoc: pruneRecordByIds(
+          state.selectionBodiesByDoc,
+          validIds,
+        ),
         hoverInfo:
           nextActiveDocId === state.activeDocId ? state.hoverInfo : null,
       };
@@ -184,6 +190,10 @@ function handleServerMessage(
         selectionByDoc: {
           ...state.selectionByDoc,
           [message.doc_id]: message.items,
+        },
+        selectionBodiesByDoc: {
+          ...state.selectionBodiesByDoc,
+          [message.doc_id]: message.bodies ?? [],
         },
       };
     }
@@ -275,6 +285,99 @@ export function viewportReducer(
   }
 }
 
+/** Mutable string reference compatible with React `useRef<string | null>`. */
+export interface DocIdRef {
+  current: string | null;
+}
+
+/**
+ * Builds synchronous tab-switching and document-targeted command dispatchers.
+ *
+ * Updates `activeDocIdRef` synchronously inside `selectDocTab` so commands issued
+ * immediately after a tab switch never target the prior document.
+ */
+export function createViewportStoreActions(
+  client: DaemonWsClient,
+  dispatch: Dispatch<ViewportAction>,
+  activeDocIdRef: DocIdRef,
+  lastSubscribedRef: DocIdRef,
+): Pick<
+  ViewportStoreHandle,
+  | "selectDocTab"
+  | "pick"
+  | "clearSelection"
+  | "setParam"
+  | "setRollback"
+  | "suppressFeature"
+  | "undo"
+  | "redo"
+  | "refreshDocs"
+> {
+  return {
+    selectDocTab: (docId: string | null) => {
+      activeDocIdRef.current = docId;
+      dispatch({ type: "SELECT_DOC_TAB", docId });
+      if (docId !== null && docId !== lastSubscribedRef.current) {
+        lastSubscribedRef.current = docId;
+        client.subscribe(docId);
+      } else if (docId === null && lastSubscribedRef.current !== null) {
+        lastSubscribedRef.current = null;
+        client.unsubscribe();
+      }
+    },
+    pick: (params: Omit<PickParams, "docId"> & { docId?: string }) => {
+      const targetDocId = params.docId ?? activeDocIdRef.current;
+      if (targetDocId === null) {
+        return;
+      }
+      client.pick({ ...params, docId: targetDocId });
+    },
+    clearSelection: (docId?: string) => {
+      const targetDocId = docId ?? activeDocIdRef.current;
+      if (targetDocId !== null) {
+        client.clearSelection(targetDocId);
+      }
+    },
+    setParam: (name: string, expression: string, docId?: string) => {
+      const targetDocId = docId ?? activeDocIdRef.current;
+      if (targetDocId !== null) {
+        client.setParam(targetDocId, name, expression);
+      }
+    },
+    setRollback: (cursor: string | null, docId?: string) => {
+      const targetDocId = docId ?? activeDocIdRef.current;
+      if (targetDocId !== null) {
+        client.setRollback(targetDocId, cursor);
+      }
+    },
+    suppressFeature: (
+      featureId: string,
+      suppressed: boolean,
+      docId?: string,
+    ) => {
+      const targetDocId = docId ?? activeDocIdRef.current;
+      if (targetDocId !== null) {
+        client.suppressFeature(targetDocId, featureId, suppressed);
+      }
+    },
+    undo: (docId?: string) => {
+      const targetDocId = docId ?? activeDocIdRef.current;
+      if (targetDocId !== null) {
+        client.undo(targetDocId);
+      }
+    },
+    redo: (docId?: string) => {
+      const targetDocId = docId ?? activeDocIdRef.current;
+      if (targetDocId !== null) {
+        client.redo(targetDocId);
+      }
+    },
+    refreshDocs: () => {
+      client.listDocs();
+    },
+  };
+}
+
 /**
  * React hook connecting {@link viewportReducer} to a live {@link DaemonWsClient}.
  *
@@ -344,20 +447,6 @@ export function useViewportStore(
     }
   }, [client, state.activeDocId]);
 
-  const selectDocTab = useCallback(
-    (docId: string | null) => {
-      dispatch({ type: "SELECT_DOC_TAB", docId });
-      if (docId !== null && docId !== lastSubscribedRef.current) {
-        lastSubscribedRef.current = docId;
-        client.subscribe(docId);
-      } else if (docId === null && lastSubscribedRef.current !== null) {
-        lastSubscribedRef.current = null;
-        client.unsubscribe();
-      }
-    },
-    [client],
-  );
-
   const setSectionPlane = useCallback((patch: Partial<SectionPlaneState>) => {
     dispatch({ type: "SET_SECTION_PLANE", patch });
   }, []);
@@ -366,95 +455,23 @@ export function useViewportStore(
     dispatch({ type: "CLEAR_ERROR" });
   }, []);
 
-  const pick = useCallback(
-    (params: Omit<PickParams, "docId"> & { docId?: string }) => {
-      const targetDocId = params.docId ?? activeDocIdRef.current;
-      if (targetDocId === null) {
-        return;
-      }
-      client.pick({ ...params, docId: targetDocId });
-    },
+  const actions = useMemo(
+    () =>
+      createViewportStoreActions(
+        client,
+        dispatch,
+        activeDocIdRef,
+        lastSubscribedRef,
+      ),
     [client],
   );
-
-  const clearSelection = useCallback(
-    (docId?: string) => {
-      const targetDocId = docId ?? activeDocIdRef.current;
-      if (targetDocId !== null) {
-        client.clearSelection(targetDocId);
-      }
-    },
-    [client],
-  );
-
-  const setParam = useCallback(
-    (name: string, expression: string, docId?: string) => {
-      const targetDocId = docId ?? activeDocIdRef.current;
-      if (targetDocId !== null) {
-        client.setParam(targetDocId, name, expression);
-      }
-    },
-    [client],
-  );
-
-  const setRollback = useCallback(
-    (cursor: string | null, docId?: string) => {
-      const targetDocId = docId ?? activeDocIdRef.current;
-      if (targetDocId !== null) {
-        client.setRollback(targetDocId, cursor);
-      }
-    },
-    [client],
-  );
-
-  const suppressFeature = useCallback(
-    (featureId: string, suppressed: boolean, docId?: string) => {
-      const targetDocId = docId ?? activeDocIdRef.current;
-      if (targetDocId !== null) {
-        client.suppressFeature(targetDocId, featureId, suppressed);
-      }
-    },
-    [client],
-  );
-
-  const undo = useCallback(
-    (docId?: string) => {
-      const targetDocId = docId ?? activeDocIdRef.current;
-      if (targetDocId !== null) {
-        client.undo(targetDocId);
-      }
-    },
-    [client],
-  );
-
-  const redo = useCallback(
-    (docId?: string) => {
-      const targetDocId = docId ?? activeDocIdRef.current;
-      if (targetDocId !== null) {
-        client.redo(targetDocId);
-      }
-    },
-    [client],
-  );
-
-  const refreshDocs = useCallback(() => {
-    client.listDocs();
-  }, [client]);
 
   return {
     state,
     dispatch,
     wsClient: client,
-    selectDocTab,
     setSectionPlane,
     clearError,
-    pick,
-    clearSelection,
-    setParam,
-    setRollback,
-    suppressFeature,
-    undo,
-    redo,
-    refreshDocs,
+    ...actions,
   };
 }

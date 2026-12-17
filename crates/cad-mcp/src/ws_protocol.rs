@@ -78,6 +78,8 @@ pub enum WsServerMessage {
     SelectionState {
         doc_id: String,
         items: Vec<TopoInspectItem>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        bodies: Vec<String>,
     },
     HoverInfo {
         doc_id: String,
@@ -505,5 +507,32 @@ mod tests {
             edge_polylines: Vec::new(),
         };
         assert!(encode_mesh_frame("doc", "body", 1, &bad_mesh).is_err());
+    }
+
+    #[test]
+    fn selection_state_serde_handles_optional_and_populated_bodies() {
+        let legacy_json = r#"{"type":"selection_state","doc_id":"doc_1","items":[]}"#;
+        let decoded: WsServerMessage = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            decoded,
+            WsServerMessage::SelectionState {
+                doc_id: "doc_1".to_string(),
+                items: Vec::new(),
+                bodies: Vec::new(),
+            }
+        );
+
+        let serialized_empty = serde_json::to_string(&decoded).unwrap();
+        assert!(!serialized_empty.contains("\"bodies\""));
+
+        let populated = WsServerMessage::SelectionState {
+            doc_id: "doc_1".to_string(),
+            items: Vec::new(),
+            bodies: vec!["body_1".to_string(), "body_0".to_string()],
+        };
+        let serialized_pop = serde_json::to_string(&populated).unwrap();
+        assert!(serialized_pop.contains(r#""bodies":["body_1","body_0"]"#));
+        let roundtrip: WsServerMessage = serde_json::from_str(&serialized_pop).unwrap();
+        assert_eq!(roundtrip, populated);
     }
 }

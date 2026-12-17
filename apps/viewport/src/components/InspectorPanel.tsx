@@ -371,12 +371,12 @@ export function InspectorPanel({
                         axis,
                       );
                       const inRange =
-                        sectionPlane.offset >= nextBounds.min &&
-                        sectionPlane.offset <= nextBounds.max;
+                        clampedSectionOffset >= nextBounds.min &&
+                        clampedSectionOffset <= nextBounds.max;
                       onSetSectionPlane({
                         axis,
                         ...(inRange
-                          ? {}
+                          ? { offset: clampedSectionOffset }
                           : {
                               offset: Number(
                                 (

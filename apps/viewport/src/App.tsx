@@ -6,6 +6,7 @@ import { StatusBar } from "./components/StatusBar";
 import {
   buildHoverHighlightKey,
   buildSelectionHighlightKeys,
+  clampSectionOffset,
 } from "./components/uiHelpers";
 import { resolveDaemonUrl, resolveSyncDaemonUrl } from "./protocol/daemonUrl";
 import type {
@@ -21,6 +22,7 @@ import type { ViewPreset } from "./viewport/pickId";
 
 const EMPTY_MESHES: Record<string, DecodedBodyMesh> = {};
 const EMPTY_SELECTION: TopoInspectItem[] = [];
+const EMPTY_SELECTION_BODIES: string[] = [];
 
 interface LocalHoverHit {
   bodyName: string;
@@ -63,8 +65,15 @@ function ViewportWorkspace({ wsUrl }: ViewportWorkspaceProps) {
 
   useEffect(() => {
     setLocalHover(null);
-    setViewportBounds(null);
   }, [state.activeDocId]);
+
+  const handleSelectDocTab = useCallback(
+    (docId: string | null) => {
+      activeDocIdRef.current = docId;
+      selectDocTab(docId);
+    },
+    [selectDocTab],
+  );
 
   const activeDocState =
     state.activeDocId !== null
@@ -81,6 +90,11 @@ function ViewportWorkspace({ wsUrl }: ViewportWorkspaceProps) {
       ? (state.selectionByDoc[state.activeDocId] ?? EMPTY_SELECTION)
       : EMPTY_SELECTION;
 
+  const selectionBodies =
+    state.activeDocId !== null
+      ? (state.selectionBodiesByDoc[state.activeDocId] ?? EMPTY_SELECTION_BODIES)
+      : EMPTY_SELECTION_BODIES;
+
   const activeBodyNames = useMemo(() => {
     if (activeDocState !== null && activeDocState.bodies.length > 0) {
       return activeDocState.bodies;
@@ -89,8 +103,18 @@ function ViewportWorkspace({ wsUrl }: ViewportWorkspaceProps) {
   }, [activeDocState, activeMeshes]);
 
   const { selectedFaceKeys, selectedEdgeKeys } = useMemo(
-    () => buildSelectionHighlightKeys(selectionItems, activeBodyNames),
-    [selectionItems, activeBodyNames],
+    () =>
+      buildSelectionHighlightKeys(
+        selectionItems,
+        activeBodyNames,
+        selectionBodies,
+      ),
+    [selectionItems, activeBodyNames, selectionBodies],
+  );
+
+  const effectiveSectionPlane = useMemo(
+    () => clampSectionOffset(state.sectionPlane, viewportBounds),
+    [state.sectionPlane, viewportBounds],
   );
 
   const effectiveHoverInfo: HoverInfoPayload | null = useMemo(() => {
@@ -224,8 +248,8 @@ function ViewportWorkspace({ wsUrl }: ViewportWorkspaceProps) {
         connectionStatus={state.connectionStatus}
         docs={state.docs}
         activeDocId={state.activeDocId}
-        sectionEnabled={state.sectionPlane.enabled}
-        onSelectDoc={selectDocTab}
+        sectionEnabled={effectiveSectionPlane.enabled}
+        onSelectDoc={handleSelectDocTab}
         onRefreshDocs={refreshDocs}
         onUndo={() => undo()}
         onRedo={() => redo()}
@@ -249,7 +273,7 @@ function ViewportWorkspace({ wsUrl }: ViewportWorkspaceProps) {
             selectedFaceKeys={selectedFaceKeys}
             selectedEdgeKeys={selectedEdgeKeys}
             hoverKey={hoverKey}
-            sectionPlane={state.sectionPlane}
+            sectionPlane={effectiveSectionPlane}
             viewPresetRequest={viewPresetRequest}
             onPick={handlePick}
             onHover={handleHover}
@@ -270,7 +294,7 @@ function ViewportWorkspace({ wsUrl }: ViewportWorkspaceProps) {
           activeDocId={state.activeDocId}
           docState={activeDocState}
           selectionItems={selectionItems}
-          sectionPlane={state.sectionPlane}
+          sectionPlane={effectiveSectionPlane}
           viewportBounds={viewportBounds}
           lastError={state.lastError}
           onSetParam={(name, expr) => setParam(name, expr)}

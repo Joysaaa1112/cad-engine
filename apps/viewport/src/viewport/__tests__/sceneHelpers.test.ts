@@ -15,6 +15,7 @@ import {
   getViewPresetDirection,
   resolveBodyHoverIds,
 } from "../CadSceneController";
+import { resetHoverOnTabSwitch, syncBoundsState } from "../CadViewport";
 
 function makeSampleMesh(bodyName = "body_0"): DecodedBodyMesh {
   return {
@@ -117,5 +118,44 @@ describe("CadSceneController pure geometry, +Z-up camera, section & shader helpe
     expect(resolveBodyHoverIds("body_0:Edge:3", "body_1")).toEqual({ faceId: -1, edgeId: -1 });
     expect(resolveBodyHoverIds("body_0:8", "body_0")).toEqual({ faceId: 8, edgeId: 8 });
     expect(resolveBodyHoverIds(null, "body_0")).toEqual({ faceId: -1, edgeId: -1 });
+  });
+
+  it("resets lastHoverKeyRef and tracks bounds transitions across tab switches", () => {
+    const prevDocRef = { current: "doc_a" as string | null };
+    const lastHoverRef = { current: "body_0:Face:2" as string | null };
+
+    // Mesh refresh on the same activeDocId preserves lastHoverKeyRef
+    expect(resetHoverOnTabSwitch(prevDocRef, lastHoverRef, "doc_a")).toBe(false);
+    expect(lastHoverRef.current).toBe("body_0:Face:2");
+
+    // Tab switch resets lastHoverKeyRef so identical key on doc_b will emit hover
+    expect(resetHoverOnTabSwitch(prevDocRef, lastHoverRef, "doc_b")).toBe(true);
+    expect(prevDocRef.current).toBe("doc_b");
+    expect(lastHoverRef.current).toBeNull();
+
+    // Bounds tracking: identical bounds across tab switch do not re-emit; empty tab emits null
+    const lastBoundsRef = {
+      current: null as { min: [number, number, number]; max: [number, number, number] } | null,
+    };
+    const boundsA = {
+      min: [0, 0, 10] as [number, number, number],
+      max: [20, 20, 50] as [number, number, number],
+    };
+    const boundsBIdentical = {
+      min: [0, 0, 10] as [number, number, number],
+      max: [20, 20, 50] as [number, number, number],
+    };
+
+    expect(syncBoundsState(lastBoundsRef, boundsA)).toBe(true);
+    expect(lastBoundsRef.current).toEqual(boundsA);
+
+    expect(syncBoundsState(lastBoundsRef, boundsBIdentical)).toBe(false);
+    expect(lastBoundsRef.current).toEqual(boundsA);
+
+    expect(syncBoundsState(lastBoundsRef, null)).toBe(true);
+    expect(lastBoundsRef.current).toBeNull();
+
+    expect(syncBoundsState(lastBoundsRef, boundsA)).toBe(true);
+    expect(lastBoundsRef.current).toEqual(boundsA);
   });
 });

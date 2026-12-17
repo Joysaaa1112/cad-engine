@@ -5,6 +5,7 @@ import type {
   ParamDef,
   ParamUnit,
   SectionAxis,
+  SectionPlaneState,
   TopoInspectItem,
   TopoKind,
 } from "../protocol/types";
@@ -167,12 +168,19 @@ export function createKeyedDebouncer<T>(
 export function buildSelectionHighlightKeys(
   items: TopoInspectItem[],
   bodyNames: string[],
+  selectionBodies?: string[],
 ): { selectedFaceKeys: Set<string>; selectedEdgeKeys: Set<string> } {
   const selectedFaceKeys = new Set<string>();
   const selectedEdgeKeys = new Set<string>();
-  const bodyPrefix = bodyNames.length === 1 ? bodyNames[0] : "*";
+  const fallbackPrefix = bodyNames.length === 1 ? bodyNames[0] : "*";
 
-  for (const item of items) {
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx];
+    const attributedBody = selectionBodies?.[idx];
+    const bodyPrefix =
+      attributedBody !== undefined && attributedBody !== ""
+        ? attributedBody
+        : fallbackPrefix;
     const kind = item.signature.kind ?? item.topo_ref.fallback_hint?.kind;
     if (kind === "Face") {
       selectedFaceKeys.add(`${bodyPrefix}:Face:${item.index}`);
@@ -274,6 +282,25 @@ export function getSectionAxisBounds(
     min: rawMin,
     max: rawMax,
     step: computeNiceStep(rawMax - rawMin, 200),
+  };
+}
+
+/** Clamps `sectionPlane.offset` into the active `bounds` range for `sectionPlane.axis`. */
+export function clampSectionOffset(
+  sectionPlane: SectionPlaneState,
+  bounds: ViewportBounds | null,
+): SectionPlaneState {
+  const { min, max } = getSectionAxisBounds(bounds, sectionPlane.axis);
+  const rawOffset = Number.isFinite(sectionPlane.offset)
+    ? sectionPlane.offset
+    : (min + max) * 0.5;
+  const clampedOffset = Math.min(max, Math.max(min, rawOffset));
+  if (clampedOffset === sectionPlane.offset) {
+    return sectionPlane;
+  }
+  return {
+    ...sectionPlane,
+    offset: clampedOffset,
   };
 }
 

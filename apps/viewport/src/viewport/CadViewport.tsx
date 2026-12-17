@@ -56,6 +56,32 @@ function boundsEqual(
   return true;
 }
 
+/** Updates `lastBoundsRef` when `nextBounds` differs and returns whether a change occurred. */
+export function syncBoundsState(
+  lastBoundsRef: { current: ViewportBounds | null },
+  nextBounds: ViewportBounds | null,
+): boolean {
+  if (!boundsEqual(lastBoundsRef.current, nextBounds)) {
+    lastBoundsRef.current = nextBounds;
+    return true;
+  }
+  return false;
+}
+
+/** Resets `lastHoverKeyRef` when `activeDocId` changes so identical hover keys re-emit. */
+export function resetHoverOnTabSwitch(
+  prevActiveDocIdRef: { current: string | null },
+  lastHoverKeyRef: { current: string | null },
+  activeDocId: string | null,
+): boolean {
+  if (prevActiveDocIdRef.current !== activeDocId) {
+    prevActiveDocIdRef.current = activeDocId;
+    lastHoverKeyRef.current = null;
+    return true;
+  }
+  return false;
+}
+
 /**
  * Interactive 3D CAD viewport wrapping {@link CadSceneController} with
  * `4px`-threshold click vs orbit-drag discrimination and `~60ms` throttled hover picking.
@@ -114,6 +140,7 @@ export function CadViewport({
   const pendingHoverPosRef = useRef<{ x: number; y: number } | null>(null);
   const lastHoverTimestampRef = useRef(0);
   const lastHoverKeyRef = useRef<string | null>(null);
+  const prevActiveDocIdRef = useRef<string | null>(activeDocId);
 
   const cancelPendingHover = () => {
     if (hoverTimerRef.current !== null) {
@@ -124,8 +151,7 @@ export function CadViewport({
   };
 
   const emitBoundsIfChanged = (bounds: ViewportBounds | null) => {
-    if (!boundsEqual(lastBoundsRef.current, bounds)) {
-      lastBoundsRef.current = bounds;
+    if (syncBoundsState(lastBoundsRef, bounds)) {
       onBoundsChangeRef.current?.(bounds);
     }
   };
@@ -178,6 +204,9 @@ export function CadViewport({
   }, []);
 
   useEffect(() => {
+    if (resetHoverOnTabSwitch(prevActiveDocIdRef, lastHoverKeyRef, activeDocId)) {
+      cancelPendingHover();
+    }
     const controller = controllerRef.current;
     if (controller === null) {
       return;

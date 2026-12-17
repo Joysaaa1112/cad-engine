@@ -138,6 +138,7 @@ export interface DocStatePayload {
 export interface SelectionStatePayload {
   doc_id: string;
   items: TopoInspectItem[];
+  bodies?: string[];
 }
 
 /** Payload for `hover_info` server messages. */

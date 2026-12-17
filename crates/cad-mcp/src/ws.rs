@@ -27,37 +27,62 @@ pub async fn ws_upgrade_handler(
 /// Resolves the active topological selection in `snap` into [`TopoInspectItem`] descriptors
 /// by matching against the primary body first and then any remaining evaluated bodies.
 pub fn build_selection_items(snap: &EvaluatedDocSnapshot) -> Vec<TopoInspectItem> {
+    build_selection_items_with_bodies(snap).0
+}
+
+/// Resolves the active topological selection in `snap` into parallel `(items, bodies)` vectors
+/// by matching against the primary body first and then any remaining evaluated bodies.
+pub fn build_selection_items_with_bodies(
+    snap: &EvaluatedDocSnapshot,
+) -> (Vec<TopoInspectItem>, Vec<String>) {
     if snap.active_selection.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
 
     let primary_name = snap.evaluated.primary_body.as_deref();
-    let mut ordered_bodies: Vec<&EvaluatedBody> = Vec::with_capacity(snap.evaluated.bodies.len());
-    if let Some(primary) = primary_name.and_then(|name| snap.evaluated.bodies.get(name)) {
-        ordered_bodies.push(primary);
+    let mut ordered_bodies: Vec<(&str, &EvaluatedBody)> =
+        Vec::with_capacity(snap.evaluated.bodies.len());
+    if let Some((name, primary)) =
+        primary_name.and_then(|name| snap.evaluated.bodies.get(name).map(|body| (name, body)))
+    {
+        ordered_bodies.push((name, primary));
     }
     for (name, body) in &snap.evaluated.bodies {
         if Some(name.as_str()) != primary_name {
-            ordered_bodies.push(body);
+            ordered_bodies.push((name.as_str(), body));
         }
     }
 
     let part_id = &snap.project.part.part_id;
-    snap.active_selection
-        .iter()
-        .filter_map(|sel| {
+    let mut items = Vec::with_capacity(snap.active_selection.len());
+    let mut bodies = Vec::with_capacity(snap.active_selection.len());
+    for sel in &snap.active_selection {
+        if let Some((item, body_name)) =
             find_topo_item_across_bodies(part_id, &ordered_bodies, sel, false)
                 .or_else(|| find_topo_item_across_bodies(part_id, &ordered_bodies, sel, true))
-        })
-        .collect()
+        {
+            items.push(item);
+            bodies.push(body_name);
+        }
+    }
+    (items, bodies)
+}
+
+fn build_selection_state_message(snap: &EvaluatedDocSnapshot) -> WsServerMessage {
+    let (items, bodies) = build_selection_items_with_bodies(snap);
+    WsServerMessage::SelectionState {
+        doc_id: snap.doc_id.0.clone(),
+        items,
+        bodies,
+    }
 }
 
 fn find_topo_item_across_bodies(
     part_id: &PartId,
-    bodies: &[&EvaluatedBody],
+    bodies: &[(&str, &EvaluatedBody)],
     target: &TopoRef,
     hash_fallback: bool,
-) -> Option<TopoInspectItem> {
+) -> Option<(TopoInspectItem, String)> {
     if &target.part_id != part_id {
         return None;
     }
@@ -66,19 +91,19 @@ fn find_topo_item_across_bodies(
         return None;
     }
 
-    for body in bodies {
+    for &(body_name, body) in bodies {
         if kind_hint != Some(TopoKind::Edge) {
             if let Some(item) =
                 find_matching_topo_entry(body.topo_map.all_faces(part_id), target, hash_fallback)
             {
-                return Some(item);
+                return Some((item, body_name.to_string()));
             }
         }
         if kind_hint != Some(TopoKind::Face) {
             if let Some(item) =
                 find_matching_topo_entry(body.topo_map.all_edges(part_id), target, hash_fallback)
             {
-                return Some(item);
+                return Some((item, body_name.to_string()));
             }
         }
     }
@@ -291,10 +316,7 @@ impl WsSession {
             self.send_binary(frame).await?;
         }
 
-        let selection = WsServerMessage::SelectionState {
-            doc_id: data.snap.doc_id.0.clone(),
-            items: build_selection_items(&data.snap),
-        };
+        let selection = build_selection_state_message(&data.snap);
         self.send_json(&selection).await?;
 
         self.last_synced_version = Some(data.snap.version);
@@ -503,10 +525,7 @@ impl WsSession {
                 if self.subscribed_doc.as_ref() == Some(&doc_id) {
                     match self.registry.snapshot(&doc_id).await {
                         Ok(snap) => {
-                            let msg = WsServerMessage::SelectionState {
-                                doc_id: snap.doc_id.0.clone(),
-                                items: build_selection_items(&snap),
-                            };
+                            let msg = build_selection_state_message(&snap);
                             self.send_json(&msg).await?;
                         }
                         Err(err) => self.handle_subscribed_doc_err(err).await?,
@@ -761,5 +780,121 @@ mod tests {
         assert_eq!(offset.unit, ParamUnit::Millimeter);
 
         let _ = shutdown_tx.send(());
+    }
+
+    #[tokio::test]
+    async fn build_selection_items_with_bodies_attributes_multi_body_selection() {
+        let registry = Arc::new(DocRegistry::new());
+        let doc_id = DocId("ws-multibody-sel".to_string());
+        registry
+            .create_doc(Some(doc_id.clone()), Some("MultiBody".to_string()))
+            .await
+            .unwrap();
+
+        let mut sk1 = SketchDoc::default();
+        sk1.expand_macro(&SketchMacro::RectangleCenter {
+            cx: 0.0,
+            cy: 0.0,
+            width: DimValue::Literal(10.0),
+            height: DimValue::Literal(10.0),
+            construction: false,
+        });
+        let mut sk2 = SketchDoc::default();
+        sk2.expand_macro(&SketchMacro::RectangleCenter {
+            cx: 50.0,
+            cy: 0.0,
+            width: DimValue::Literal(8.0),
+            height: DimValue::Literal(8.0),
+            construction: false,
+        });
+
+        registry
+            .execute_tx(
+                &doc_id,
+                vec![
+                    DocCommand::AddFeature {
+                        node: FeatureNode {
+                            id: FeatureId("sk1".to_string()),
+                            name: "Sk1".to_string(),
+                            kind: FeatureKind::Sketch {
+                                support: SketchSupport::Plane(PlaneRef::StandardXY),
+                                doc: sk1,
+                            },
+                            suppressed: false,
+                        },
+                        after: None,
+                    },
+                    DocCommand::AddFeature {
+                        node: FeatureNode {
+                            id: FeatureId("ex1".to_string()),
+                            name: "Ex1".to_string(),
+                            kind: FeatureKind::Extrude {
+                                sketch_id: FeatureId("sk1".to_string()),
+                                profile_id: None,
+                                depth: ExprOrVal::Value(10.0),
+                                operation: ExtrudeOp::NewBody,
+                                symmetric: false,
+                                flip_direction: false,
+                                target_body: None,
+                            },
+                            suppressed: false,
+                        },
+                        after: None,
+                    },
+                    DocCommand::AddFeature {
+                        node: FeatureNode {
+                            id: FeatureId("sk2".to_string()),
+                            name: "Sk2".to_string(),
+                            kind: FeatureKind::Sketch {
+                                support: SketchSupport::Plane(PlaneRef::StandardXY),
+                                doc: sk2,
+                            },
+                            suppressed: false,
+                        },
+                        after: None,
+                    },
+                    DocCommand::AddFeature {
+                        node: FeatureNode {
+                            id: FeatureId("ex2".to_string()),
+                            name: "Ex2".to_string(),
+                            kind: FeatureKind::Extrude {
+                                sketch_id: FeatureId("sk2".to_string()),
+                                profile_id: None,
+                                depth: ExprOrVal::Value(6.0),
+                                operation: ExtrudeOp::NewBody,
+                                symmetric: false,
+                                flip_direction: false,
+                                target_body: None,
+                            },
+                            suppressed: false,
+                        },
+                        after: None,
+                    },
+                    DocCommand::PickAndSelect {
+                        body: Some("body_1".to_string()),
+                        kind: TopoKind::Face,
+                        index: 1,
+                        append: false,
+                    },
+                    DocCommand::PickAndSelect {
+                        body: Some("body_0".to_string()),
+                        kind: TopoKind::Edge,
+                        index: 2,
+                        append: true,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let snap = registry.snapshot(&doc_id).await.unwrap();
+        let (items, bodies) = build_selection_items_with_bodies(&snap);
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].index, 1);
+        assert_eq!(items[0].signature.kind, TopoKind::Face);
+        assert_eq!(items[1].index, 2);
+        assert_eq!(items[1].signature.kind, TopoKind::Edge);
+        assert_eq!(bodies, vec!["body_1".to_string(), "body_0".to_string()]);
+        assert_eq!(build_selection_items(&snap), items);
     }
 }

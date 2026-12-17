@@ -13,6 +13,7 @@ import {
 import {
   buildHoverHighlightKey,
   buildSelectionHighlightKeys,
+  clampSectionOffset,
   computeSliderRange,
   countMeshStats,
   createKeyedDebouncer,
@@ -297,6 +298,22 @@ describe("highlight keys and formatting helpers", () => {
     expect(Array.from(multi.selectedFaceKeys)).toEqual(["*:Face:2"]);
     expect(Array.from(multi.selectedEdgeKeys)).toEqual(["*:Edge:7"]);
 
+    const attributed = buildSelectionHighlightKeys(
+      [faceItem, edgeItem],
+      ["body_0", "body_1"],
+      ["body_1", "body_0"],
+    );
+    expect(Array.from(attributed.selectedFaceKeys)).toEqual(["body_1:Face:2"]);
+    expect(Array.from(attributed.selectedEdgeKeys)).toEqual(["body_0:Edge:7"]);
+
+    const partialMulti = buildSelectionHighlightKeys(
+      [faceItem, edgeItem],
+      ["body_0", "body_1"],
+      ["body_1"],
+    );
+    expect(Array.from(partialMulti.selectedFaceKeys)).toEqual(["body_1:Face:2"]);
+    expect(Array.from(partialMulti.selectedEdgeKeys)).toEqual(["*:Edge:7"]);
+
     const hoverInfo: HoverInfoPayload = {
       doc_id: "doc_1",
       body: "body_0",
@@ -356,5 +373,61 @@ describe("highlight keys and formatting helpers", () => {
     );
     expect(formatTopoMeasure(makeInspectItem(1, "Edge", 40))).toBe("40.00 mm");
     expect(formatVec3([1, -2.345, 0.5])).toBe("(1.00, -2.35, 0.50)");
+  });
+
+  it("clamps sectionPlane offset into active viewportBounds even when bounds exclude zero", () => {
+    const positiveBounds = {
+      min: [0, 0, 10] as [number, number, number],
+      max: [20, 20, 50] as [number, number, number],
+    };
+    const initial = {
+      enabled: true,
+      axis: "z" as const,
+      offset: 0,
+      flipped: false,
+    };
+    expect(clampSectionOffset(initial, positiveBounds)).toEqual({
+      enabled: true,
+      axis: "z",
+      offset: 10,
+      flipped: false,
+    });
+
+    const negativeBounds = {
+      min: [-50, -20, -40] as [number, number, number],
+      max: [-10, 20, -5] as [number, number, number],
+    };
+    expect(
+      clampSectionOffset(
+        { enabled: true, axis: "x", offset: 0, flipped: true },
+        negativeBounds,
+      ),
+    ).toEqual({
+      enabled: true,
+      axis: "x",
+      offset: -10,
+      flipped: true,
+    });
+
+    const inRange = {
+      enabled: true,
+      axis: "z" as const,
+      offset: 25,
+      flipped: false,
+    };
+    expect(clampSectionOffset(inRange, positiveBounds)).toBe(inRange);
+
+    expect(
+      clampSectionOffset(
+        { enabled: true, axis: "z", offset: 150, flipped: false },
+        null,
+      ),
+    ).toEqual({
+      enabled: true,
+      axis: "z",
+      offset: 100,
+      flipped: false,
+    });
+    expect(clampSectionOffset(initial, null)).toBe(initial);
   });
 });

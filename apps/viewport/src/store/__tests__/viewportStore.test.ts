@@ -6,7 +6,11 @@ import type {
   TopoInspectItem,
   WsServerMessage,
 } from "../../protocol/types";
-import { initialViewportState, viewportReducer } from "../viewportStore";
+import {
+  createViewportStoreActions,
+  initialViewportState,
+  viewportReducer,
+} from "../viewportStore";
 
 function makeMesh(docId: string, bodyName: string, docVersion = 1): DecodedBodyMesh {
   return {
@@ -133,6 +137,7 @@ describe("viewportReducer (multi-doc store)", () => {
     expect(state.docStates).toEqual({});
     expect(state.meshesByDoc).toEqual({});
     expect(state.selectionByDoc).toEqual({});
+    expect(state.selectionBodiesByDoc).toEqual({});
     expect(state.hoverInfo).toBeNull();
     expect(state.sectionPlane).toEqual({
       enabled: false,
@@ -174,19 +179,31 @@ describe("viewportReducer (multi-doc store)", () => {
         type: "selection_state",
         doc_id: "doc_a",
         items: [makeTopoItem(0)],
+        bodies: ["body_0"],
       },
     });
+    expect(state.selectionBodiesByDoc["doc_a"]).toEqual(["body_0"]);
 
     // Switch tab to doc_b and populate doc_b caches
     state = viewportReducer(state, { type: "SELECT_DOC_TAB", docId: "doc_b" });
     state = viewportReducer(state, {
       type: "SERVER_MESSAGE",
-      message: { type: "doc_state", ...makeDocState("doc_b", 1, ["body_0"]) },
+      message: { type: "doc_state", ...makeDocState("doc_b", 1, ["body_0", "body_1"]) },
     });
     state = viewportReducer(state, {
       type: "MESH_FRAME",
       mesh: makeMesh("doc_b", "body_0", 1),
     });
+    state = viewportReducer(state, {
+      type: "SERVER_MESSAGE",
+      message: {
+        type: "selection_state",
+        doc_id: "doc_b",
+        items: [makeTopoItem(1, "Face"), makeTopoItem(2, "Edge")],
+        bodies: ["body_1", "body_0"],
+      },
+    });
+    expect(state.selectionBodiesByDoc["doc_b"]).toEqual(["body_1", "body_0"]);
 
     // Close doc_b (active) -> falls back to doc_a and deletes doc_b caches
     state = viewportReducer(state, {
@@ -200,6 +217,7 @@ describe("viewportReducer (multi-doc store)", () => {
     expect(state.docStates["doc_b"]).toBeUndefined();
     expect(state.meshesByDoc["doc_b"]).toBeUndefined();
     expect(state.selectionByDoc["doc_b"]).toBeUndefined();
+    expect(state.selectionBodiesByDoc["doc_b"]).toBeUndefined();
     expect(state.meshesByDoc["doc_a"]["body_0"]).toBeDefined();
 
     // Close remaining doc -> activeDocId becomes null and all caches removed
@@ -211,6 +229,7 @@ describe("viewportReducer (multi-doc store)", () => {
     expect(state.docStates).toEqual({});
     expect(state.meshesByDoc).toEqual({});
     expect(state.selectionByDoc).toEqual({});
+    expect(state.selectionBodiesByDoc).toEqual({});
   });
 
   it("ignores stale binary frames and state messages from non-active or unsubscribed docs", () => {
@@ -369,6 +388,82 @@ describe("viewportReducer (multi-doc store)", () => {
 
     state = viewportReducer(state, { type: "CLEAR_ERROR" });
     expect(state.lastError).toBeNull();
+  });
+
+  it("updates activeDocIdRef synchronously in selectDocTab so immediate post-switch commands target the new doc", () => {
+    const sockets: MockSocket[] = [];
+    const client = new DaemonWsClient("ws://127.0.0.1:8765/ws", {
+      createWebSocket: () => {
+        const sock = new MockSocket();
+        sockets.push(sock);
+        return sock;
+      },
+    });
+    client.connect();
+    sockets[0].triggerOpen();
+
+    const dispatch = vi.fn();
+    const activeDocIdRef = { current: "doc_a" as string | null };
+    const lastSubscribedRef = { current: "doc_a" as string | null };
+    const actions = createViewportStoreActions(
+      client,
+      dispatch,
+      activeDocIdRef,
+      lastSubscribedRef,
+    );
+
+    actions.selectDocTab("doc_b");
+    expect(activeDocIdRef.current).toBe("doc_b");
+    expect(lastSubscribedRef.current).toBe("doc_b");
+    expect(dispatch).toHaveBeenCalledWith({
+      type: "SELECT_DOC_TAB",
+      docId: "doc_b",
+    });
+
+    // Immediate commands before any React re-render MUST target doc_b, not doc_a
+    actions.pick({ body: "body_1", kind: "Face", index: 0, append: false });
+    actions.clearSelection();
+    actions.setParam("width", "85");
+    actions.setRollback("f1");
+    actions.suppressFeature("f2", true);
+    actions.undo();
+    actions.redo();
+
+    const parsed = sockets[0].sent.map((raw) => JSON.parse(raw));
+    expect(parsed).toEqual([
+      { type: "subscribe", doc_id: "doc_b" },
+      {
+        type: "pick",
+        doc_id: "doc_b",
+        body: "body_1",
+        kind: "Face",
+        index: 0,
+        append: false,
+      },
+      { type: "clear_selection", doc_id: "doc_b" },
+      { type: "set_param", doc_id: "doc_b", name: "width", expression: "85" },
+      { type: "set_rollback", doc_id: "doc_b", cursor: "f1" },
+      {
+        type: "suppress_feature",
+        doc_id: "doc_b",
+        feature_id: "f2",
+        suppressed: true,
+      },
+      { type: "undo", doc_id: "doc_b" },
+      { type: "redo", doc_id: "doc_b" },
+    ]);
+
+    // Switching to null suppresses immediate commands synchronously
+    const sentBeforeNull = sockets[0].sent.length;
+    actions.selectDocTab(null);
+    expect(activeDocIdRef.current).toBeNull();
+    actions.pick({ body: "body_0", kind: "Edge", index: 1 });
+    actions.undo();
+    expect(sockets[0].sent.slice(sentBeforeNull).map((r) => JSON.parse(r))).toEqual([
+      { type: "unsubscribe" },
+    ]);
+
+    client.disconnect();
   });
 });
 
