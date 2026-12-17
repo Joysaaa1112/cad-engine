@@ -7,3 +7,5 @@
 *.glb
 .DS_Store
 Thumbs.db
+/apps/viewport/node_modules/
+/apps/viewport/dist/
